@@ -39,11 +39,12 @@ public static class EditFamilyGeometryHandler
             "deleteelements" => ExecuteDelete(uidoc!, doc, request),
             "combineelements" or "cutgeometry" => ExecuteCombineElements(uidoc!, doc, request),
             "configuresweptblenddetour" => ExecuteConfigureSweptBlendDetour(uidoc!, doc, request),
+            "configurefrontal125slanted" => ExecuteConfigureFrontal125Slanted(uidoc!, doc, request),
             _ => throw new ArgumentException(
                 $"Operación desconocida '{request.Operation}'. Operaciones soportadas: " +
                 "Move, Rotate, Mirror, SetExtrusionBounds, ScaleProfile, OffsetProfile, " +
                 "ReplaceExtrusionProfile, CreateExtrusion, SetFamilyParameter, DeleteElements, " +
-                "CombineElements, ConfigureSweptBlendDetour.")
+                "CombineElements, ConfigureSweptBlendDetour, ConfigureFrontal125Slanted.")
         };
     }
 
@@ -403,7 +404,10 @@ public static class EditFamilyGeometryHandler
 
     private static EditFamilyGeometryResponse ExecuteConfigureSweptBlendDetour(UIDocument uidoc, Document doc, EditFamilyGeometryRequest request)
     {
-        // 1. Resolver el SweptBlend objetivo (por defecto elementId, selección o 5626051)
+        var famMgr = doc.FamilyManager
+            ?? throw new InvalidOperationException("El documento no contiene un FamilyManager.");
+
+        // 1. Resolver el SweptBlend objetivo (por defecto elementId, selección, visibilidad 'Exterior' o 5626051)
         ElementId targetId;
         if (request.ElementId.HasValue)
         {
@@ -419,23 +423,73 @@ public static class EditFamilyGeometryHandler
         }
         else
         {
-            targetId = new ElementId(5626051L);
+            var extVis = famMgr.get_Parameter("Exterior");
+            var exteriorSb = new FilteredElementCollector(doc)
+                .OfClass(typeof(SweptBlend))
+                .Cast<SweptBlend>()
+                .FirstOrDefault(s => extVis != null && famMgr.GetAssociatedFamilyParameter(s.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM))?.Id == extVis.Id);
+            targetId = exteriorSb?.Id ?? new ElementId(5626051L);
         }
 
         if (doc.GetElement(targetId) is not SweptBlend sb)
             throw new InvalidOperationException($"El elemento {targetId.Value} no es un SweptBlend válido en la familia activa.");
 
-        var famMgr = doc.FamilyManager
-            ?? throw new InvalidOperationException("El documento no contiene un FamilyManager.");
+        var existingOffsetParam = famMgr.get_Parameter("Offset Post");
+        var existingWidthParam = famMgr.get_Parameter("Width Post");
+        var existingShiftParam = famMgr.get_Parameter("Shift Post");
+        var ySupParam = famMgr.get_Parameter("Y Sup");
+        var heightPostParam = famMgr.get_Parameter("Height Post");
+        var gapVParam = famMgr.get_Parameter("Gap V");
+        var currentTypeSnapshot = famMgr.CurrentType;
 
-        double offsetMeters = request.OffsetMeters ?? request.Rectangle?.DepthMeters ?? 0.200;
-        double widthMeters = request.NumericValue ?? request.Rectangle?.WidthMeters ?? 0.200;
+        bool hasExplicitOffset = request.OffsetMeters.HasValue || request.Rectangle?.DepthMeters != null;
+        bool hasExplicitWidth = request.NumericValue.HasValue || request.Rectangle?.WidthMeters != null;
+        bool hasExplicitShift = request.TranslationMeters != null;
+
+        double defaultOffsetMeters = existingOffsetParam != null && currentTypeSnapshot != null && currentTypeSnapshot.HasValue(existingOffsetParam)
+            ? UnitConverter.FeetToMeters(currentTypeSnapshot.AsDouble(existingOffsetParam) ?? UnitConverter.MetersToFeet(0.200))
+            : 0.200;
+        double defaultWidthMeters = existingWidthParam != null && currentTypeSnapshot != null && currentTypeSnapshot.HasValue(existingWidthParam)
+            ? UnitConverter.FeetToMeters(currentTypeSnapshot.AsDouble(existingWidthParam) ?? UnitConverter.MetersToFeet(0.200))
+            : 0.200;
+        double defaultShiftMeters = existingShiftParam != null && currentTypeSnapshot != null && currentTypeSnapshot.HasValue(existingShiftParam)
+            ? UnitConverter.FeetToMeters(currentTypeSnapshot.AsDouble(existingShiftParam) ?? 0.0)
+            : 0.0;
+
+        double offsetMeters = request.OffsetMeters ?? request.Rectangle?.DepthMeters ?? defaultOffsetMeters;
+        double widthMeters = request.NumericValue ?? request.Rectangle?.WidthMeters ?? defaultWidthMeters;
+        double shiftMeters = request.TranslationMeters?.X ?? defaultShiftMeters;
 
         if (offsetMeters <= 0 || widthMeters <= 0)
             throw new ArgumentException("Los valores de 'Offset Post' y 'Width Post' deben ser mayores que cero.");
 
         double offsetFeet = UnitConverter.MetersToFeet(offsetMeters);
         double widthFeet = UnitConverter.MetersToFeet(widthMeters);
+        double shiftFeet = UnitConverter.MetersToFeet(shiftMeters);
+
+        double? ySupHostFeet = ySupParam != null && currentTypeSnapshot != null && currentTypeSnapshot.HasValue(ySupParam)
+            ? currentTypeSnapshot.AsDouble(ySupParam)
+            : null;
+        double? heightPostFeet = heightPostParam != null && currentTypeSnapshot != null && currentTypeSnapshot.HasValue(heightPostParam)
+            ? currentTypeSnapshot.AsDouble(heightPostParam)
+            : null;
+        double gapVHostFeet = gapVParam != null && currentTypeSnapshot != null && currentTypeSnapshot.HasValue(gapVParam)
+            ? (currentTypeSnapshot.AsDouble(gapVParam) ?? 0.0)
+            : 0.0;
+
+        // 1B. Antes de abrir la Transaction en doc, intentar anclar la familia de perfil anidada a 'Y Sup' (crecimiento hacia abajo)
+        bool nestedProfileAnchored = false;
+        string verticalAnchorNote = "Sin parámetro 'Y Sup'";
+        if (ySupHostFeet.HasValue)
+        {
+            FamilySymbol? preSymbol = ResolveSweptBlendProfileSymbol(doc, sb);
+            if (preSymbol != null)
+            {
+                nestedProfileAnchored = TryAnchorProfileTopToYSup(doc, preSymbol.Family, ySupHostFeet.Value, out verticalAnchorNote);
+                sb = doc.GetElement(targetId) as SweptBlend
+                    ?? throw new InvalidOperationException($"No se pudo recuperar el SweptBlend {targetId.Value} tras recargar el perfil.");
+            }
+        }
 
         var affectedIds = new List<ElementId> { sb.Id };
         int createdDimsCount = 0;
@@ -468,30 +522,42 @@ public static class EditFamilyGeometryHandler
 
             double thicknessFeet = origType?.AsDouble(thicknessParam) ?? UnitConverter.MetersToFeet(0.010);
 
-            // 2. Crear o recuperar los parámetros de ejemplar: Offset Post, Width Post, Total Depth Post
+            // 2. Crear o recuperar parámetros de ejemplar: Offset Post, Width Post, Shift Post, Total Depth Post y Axis Pos Post
             var offsetPostParam = famMgr.get_Parameter("Offset Post")
                 ?? famMgr.AddParameter("Offset Post", GroupTypeId.Geometry, SpecTypeId.Length, true);
 
             var widthPostParam = famMgr.get_Parameter("Width Post")
                 ?? famMgr.AddParameter("Width Post", GroupTypeId.Geometry, SpecTypeId.Length, true);
 
+            var shiftPostParam = famMgr.get_Parameter("Shift Post")
+                ?? famMgr.AddParameter("Shift Post", GroupTypeId.Geometry, SpecTypeId.Length, true);
+
             var totalDepthParam = famMgr.get_Parameter("Total Depth Post")
                 ?? famMgr.AddParameter("Total Depth Post", GroupTypeId.Geometry, SpecTypeId.Length, true);
 
-            // Asignar valores iniciales de 200mm en todos los tipos de la familia para evitar 0 en regeneraciones
+            var axisPosPostParam = famMgr.get_Parameter("Axis Pos Post")
+                ?? famMgr.AddParameter("Axis Pos Post", GroupTypeId.Geometry, SpecTypeId.Length, true);
+
+            // Garantizar valores iniciales válidos en todos los tipos sin sobrescribir ajustes previos del usuario
             foreach (FamilyType ft in famMgr.Types)
             {
                 if (string.IsNullOrWhiteSpace(ft.Name)) continue;
                 famMgr.CurrentType = ft;
-                famMgr.Set(offsetPostParam, offsetFeet);
-                famMgr.Set(widthPostParam, widthFeet);
+                if (hasExplicitOffset || !ft.HasValue(offsetPostParam))
+                    famMgr.Set(offsetPostParam, offsetFeet);
+                if (hasExplicitWidth || !ft.HasValue(widthPostParam))
+                    famMgr.Set(widthPostParam, widthFeet);
+                if (hasExplicitShift || !ft.HasValue(shiftPostParam))
+                    famMgr.Set(shiftPostParam, shiftFeet);
             }
             if (origType != null)
                 famMgr.CurrentType = origType;
 
             famMgr.Set(offsetPostParam, offsetFeet);
             famMgr.Set(widthPostParam, widthFeet);
+            famMgr.Set(shiftPostParam, shiftFeet);
             famMgr.SetFormula(totalDepthParam, "Offset Post + 2 * Thickness");
+            famMgr.SetFormula(axisPosPostParam, "Length / 2 + Shift Post");
 
             // 3. Limpiar elementos auxiliares previos si la operación se re-ejecuta
             var oldVoidIds = new List<ElementId>();
@@ -511,7 +577,7 @@ public static class EditFamilyGeometryHandler
 
             string[] helperPlaneNames =
             {
-                "Post_Inner_Left", "Post_Inner_Right", "Post_Outer_Left", "Post_Outer_Right",
+                "Post_Center_X", "Post_Inner_Left", "Post_Inner_Right", "Post_Outer_Left", "Post_Outer_Right",
                 "Post_Wing_Front", "Post_Detour_Inner", "Post_Detour_Outer"
             };
             var oldPlaneIds = new FilteredElementCollector(doc)
@@ -523,14 +589,8 @@ public static class EditFamilyGeometryHandler
             if (oldPlaneIds.Count > 0)
                 doc.Delete(oldPlaneIds);
 
-            // 4. Duplicar el FamilySymbol del perfil de 5626051 y asociar su espesor a 'Total Depth Post'
-            FamilySymbol? origSymbol = sb.BottomProfileSymbol?.Profile;
-            if (origSymbol == null)
-            {
-                var p1Id = sb.get_Parameter(BuiltInParameter.PROFILE1_FAM_TYPE)?.AsElementId();
-                if (p1Id != null && p1Id != ElementId.InvalidElementId)
-                    origSymbol = doc.GetElement(p1Id) as FamilySymbol;
-            }
+            // 4. Duplicar/actualizar el FamilySymbol del perfil, asociar espesor a 'Total Depth Post' y anclar tope a 'Y Sup'
+            FamilySymbol? origSymbol = ResolveSweptBlendProfileSymbol(doc, sb);
 
             if (origSymbol == null)
                 throw new InvalidOperationException($"No se pudo obtener el FamilySymbol de perfil del SweptBlend {sb.Id.Value}.");
@@ -551,13 +611,33 @@ public static class EditFamilyGeometryHandler
                 if (newParam == null || newParam.IsReadOnly || !famMgr.CanElementParameterBeAssociated(newParam))
                     continue;
 
-                if (assoc.Id == thicknessParam.Id || assoc.Definition.Name.Equals("Thickness", StringComparison.OrdinalIgnoreCase))
+                var targetFamParam = (assoc.Id == thicknessParam.Id || assoc.Definition.Name.Equals("Thickness", StringComparison.OrdinalIgnoreCase))
+                    ? totalDepthParam
+                    : assoc;
+
+                if (famMgr.GetAssociatedFamilyParameter(newParam)?.Id != targetFamParam.Id)
                 {
-                    famMgr.AssociateElementParameterToFamilyParameter(newParam, totalDepthParam);
+                    famMgr.AssociateElementParameterToFamilyParameter(newParam, targetFamParam);
                 }
-                else
+            }
+
+            if (ySupParam != null)
+            {
+                var profileYSupParam = newSymbol.LookupParameter("Y Sup");
+                if (profileYSupParam != null && !profileYSupParam.IsReadOnly && famMgr.CanElementParameterBeAssociated(profileYSupParam))
                 {
-                    famMgr.AssociateElementParameterToFamilyParameter(newParam, assoc);
+                    if (famMgr.GetAssociatedFamilyParameter(profileYSupParam)?.Id != ySupParam.Id)
+                        famMgr.AssociateElementParameterToFamilyParameter(profileYSupParam, ySupParam);
+                }
+            }
+
+            if (heightPostParam != null)
+            {
+                var profileHeightParam = newSymbol.LookupParameter("Height");
+                if (profileHeightParam != null && !profileHeightParam.IsReadOnly && famMgr.CanElementParameterBeAssociated(profileHeightParam))
+                {
+                    if (famMgr.GetAssociatedFamilyParameter(profileHeightParam)?.Id != heightPostParam.Id)
+                        famMgr.AssociateElementParameterToFamilyParameter(profileHeightParam, heightPostParam);
                 }
             }
 
@@ -603,15 +683,41 @@ public static class EditFamilyGeometryHandler
                 sbBox = sb.get_BoundingBox(null)!;
             }
 
-            // 5. Localizar planos de referencia existentes y crear los 7 planos de referencia del quiebre
+            // Verificar anclaje vertical superior en 'Y Sup' (crecimiento de 'Height Post' hacia abajo)
+            if (ySupParam != null && ySupHostFeet.HasValue && heightPostParam != null && heightPostFeet.HasValue)
+            {
+                double expMinZ = Math.Min(ySupHostFeet.Value - heightPostFeet.Value, ySupHostFeet.Value - heightPostFeet.Value + gapVHostFeet);
+                double expMaxZ = Math.Max(ySupHostFeet.Value, ySupHostFeet.Value + gapVHostFeet);
+                double zTolFeet = UnitConverter.MetersToFeet(0.005);
+
+                bool zBoundsOk = nestedProfileAnchored &&
+                                 Math.Abs(sbBox.Max.Z - expMaxZ) <= zTolFeet &&
+                                 Math.Abs(sbBox.Min.Z - expMinZ) <= zTolFeet;
+
+                if (zBoundsOk)
+                {
+                    verticalAnchorNote = "Borde superior anclado a 'Y Sup' en el perfil (crecimiento de 'Height Post' hacia abajo)";
+                }
+                else if (!nestedProfileAnchored)
+                {
+                    if (TryApplySweptBlendVerticalOffsetsFallback(famMgr, sb, ySupParam, heightPostParam, gapVParam, ref verticalAnchorNote))
+                    {
+                        doc.Regenerate();
+                        sbBox = sb.get_BoundingBox(null)!;
+                    }
+                }
+                else
+                {
+                    RevitExternalEventHandler.LogTrace(
+                        $"ConfigureSweptBlendDetour warning: perfil anclado pero Z=[{UnitConverter.FeetToMeters(sbBox.Min.Z):F4},{UnitConverter.FeetToMeters(sbBox.Max.Z):F4}] != esperado [{UnitConverter.FeetToMeters(expMinZ):F4},{UnitConverter.FeetToMeters(expMaxZ):F4}].");
+                }
+            }
+
+            // 5. Localizar planos de referencia existentes y crear los 8 planos de referencia del quiebre
             var allRefPlanes = new FilteredElementCollector(doc)
                 .OfClass(typeof(ReferencePlane))
                 .Cast<ReferencePlane>()
                 .ToList();
-
-            var rpCenterX = allRefPlanes.FirstOrDefault(r => r.Name.Equals("Center (Left/Right)", StringComparison.OrdinalIgnoreCase))
-                ?? allRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && Math.Abs(r.BubbleEnd.X) < 1e-4)
-                ?? throw new InvalidOperationException("No se encontró el plano de referencia central X ('Center (Left/Right)').");
 
             var rpCenterY = allRefPlanes.FirstOrDefault(r => r.Name.Equals("Center (Front/Back)", StringComparison.OrdinalIgnoreCase))
                 ?? allRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.Y) > 0.99 && Math.Abs(r.BubbleEnd.Y) < 1e-4)
@@ -620,14 +726,24 @@ public static class EditFamilyGeometryHandler
             double xLeftEnd = sbBox.Min.X;
             double xRightEnd = sbBox.Max.X;
 
-            var rpLeftEnd = allRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && Math.Abs(r.BubbleEnd.X - xLeftEnd) < 1e-3);
-            var rpRightEnd = allRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && Math.Abs(r.BubbleEnd.X - xRightEnd) < 1e-3);
+            var rpLeftEnd = allRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && Math.Abs(r.BubbleEnd.X - xLeftEnd) < 1e-3)
+                ?? throw new InvalidOperationException("No se encontró el plano de referencia del extremo izquierdo de la tapajunta.");
+            var rpRightEnd = allRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && Math.Abs(r.BubbleEnd.X - xRightEnd) < 1e-3)
+                ?? throw new InvalidOperationException("No se encontró el plano de referencia del extremo derecho de la tapajunta.");
 
             double halfWidth = widthFeet * 0.5;
-            double xInnerLeft = -halfWidth;
-            double xInnerRight = halfWidth;
-            double xOuterLeft = -(halfWidth + thicknessFeet);
-            double xOuterRight = halfWidth + thicknessFeet;
+            double xCenter = shiftFeet;
+            double xInnerLeft = xCenter - halfWidth;
+            double xInnerRight = xCenter + halfWidth;
+            double xOuterLeft = xCenter - (halfWidth + thicknessFeet);
+            double xOuterRight = xCenter + (halfWidth + thicknessFeet);
+
+            double minMarginFeet = UnitConverter.MetersToFeet(0.001);
+            if (xOuterLeft <= xLeftEnd + minMarginFeet || xOuterRight >= xRightEnd - minMarginFeet)
+            {
+                throw new InvalidOperationException(
+                    "El quiebre excede los límites longitudinales de 'Length'. Reduce 'Shift Post' o 'Width Post' para conservar alas laterales.");
+            }
 
             double yWingFront = -thicknessFeet;
             double yDetourInner = -(thicknessFeet + offsetFeet);
@@ -636,8 +752,8 @@ public static class EditFamilyGeometryHandler
             ReferencePlane CreateVerticalPlane(double xFeet, string name)
             {
                 var rp = doc.FamilyCreate.NewReferencePlane(
-                    new XYZ(xFeet, 2.0, 0.0),
-                    new XYZ(xFeet, -2.0, 0.0),
+                    new XYZ(xFeet, 4.0, 0.0),
+                    new XYZ(xFeet, -6.0, 0.0),
                     XYZ.BasisZ,
                     planView);
                 rp.Name = name;
@@ -648,8 +764,8 @@ public static class EditFamilyGeometryHandler
             ReferencePlane CreateHorizontalPlane(double yFeet, string name)
             {
                 var rp = doc.FamilyCreate.NewReferencePlane(
-                    new XYZ(2.0, yFeet, 0.0),
-                    new XYZ(-2.0, yFeet, 0.0),
+                    new XYZ(10.0, yFeet, 0.0),
+                    new XYZ(-10.0, yFeet, 0.0),
                     XYZ.BasisZ,
                     planView);
                 rp.Name = name;
@@ -657,6 +773,7 @@ public static class EditFamilyGeometryHandler
                 return rp;
             }
 
+            var rpPostCenterX = CreateVerticalPlane(xCenter, "Post_Center_X");
             var rpInnerLeft = CreateVerticalPlane(xInnerLeft, "Post_Inner_Left");
             var rpInnerRight = CreateVerticalPlane(xInnerRight, "Post_Inner_Right");
             var rpOuterLeft = CreateVerticalPlane(xOuterLeft, "Post_Outer_Left");
@@ -668,7 +785,7 @@ public static class EditFamilyGeometryHandler
 
             doc.Regenerate();
 
-            // 6. Crear las cotas paramétricas en Ref. Level (EQ, Width Post, Offset Post, Thickness)
+            // 6. Crear las cotas paramétricas en Ref. Level (Axis Pos Post, EQ, Width Post, Offset Post, Thickness)
             void TryCreateLabeledDimension(ReferencePlane rp1, ReferencePlane rp2, Line dimLine, FamilyParameter labelParam)
             {
                 try
@@ -690,12 +807,19 @@ public static class EditFamilyGeometryHandler
                 }
             }
 
-            // 6.1 Simetría EQ respecto a Center (Left/Right)
+            // 6.0 Posición longitudinal del eje móvil Post_Center_X desde el extremo izquierdo ('Length / 2 + Shift Post')
+            TryCreateLabeledDimension(
+                rpLeftEnd,
+                rpPostCenterX,
+                Line.CreateBound(new XYZ(xLeftEnd, -0.9, 0.0), new XYZ(xCenter, -0.9, 0.0)),
+                axisPosPostParam);
+
+            // 6.1 Simetría EQ respecto al eje móvil Post_Center_X
             try
             {
                 var eqRefs = new ReferenceArray();
                 eqRefs.Append(rpInnerLeft.GetReference());
-                eqRefs.Append(rpCenterX.GetReference());
+                eqRefs.Append(rpPostCenterX.GetReference());
                 eqRefs.Append(rpInnerRight.GetReference());
                 var eqDim = doc.FamilyCreate.NewLinearDimension(
                     planView,
@@ -786,8 +910,8 @@ public static class EditFamilyGeometryHandler
             var sketchPlane = planView.SketchPlane
                 ?? SketchPlane.Create(doc, Plane.CreateByNormalAndOrigin(XYZ.BasisZ, XYZ.Zero));
 
-            double voidStartFeet = UnitConverter.MetersToFeet(-1.0);
-            double voidEndFeet = UnitConverter.MetersToFeet(5.0);
+            double voidStartFeet = Math.Min(UnitConverter.MetersToFeet(-10.0), sbBox.Min.Z - UnitConverter.MetersToFeet(2.0));
+            double voidEndFeet = Math.Max(UnitConverter.MetersToFeet(10.0), sbBox.Max.Z + UnitConverter.MetersToFeet(2.0));
 
             var voidExt = doc.FamilyCreate.NewExtrusion(false, profile, sketchPlane, voidEndFeet);
             voidExt.StartOffset = voidStartFeet;
@@ -868,7 +992,9 @@ public static class EditFamilyGeometryHandler
         return BuildResponse("ConfigureSweptBlendDetour", doc, new List<ElementId> { sb.Id },
             $"Quiebre paramétrico configurado exitosamente en elemento {sb.Id.Value}: " +
             $"Offset Post = {offsetMeters * 1000:F0} mm (Ejemplar), Width Post = {widthMeters * 1000:F0} mm (Ejemplar), " +
+            $"Shift Post = {shiftMeters * 1000:F0} mm (Ejemplar), Axis Pos Post = 'Length / 2 + Shift Post', " +
             $"Total Depth Post = 'Offset Post + 2 * Thickness', perfil '{new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().FirstOrDefault(s => s.Name == "Perfil_Exterior_Poste")?.Name}', " +
+            $"Anclaje vertical: {verticalAnchorNote}, " +
             $"{createdDimsCount} cotas paramétricas creadas, {alignedEdgesCount} bordes alineados ({alignmentStrategy}) y corte vacío aplicado (Void Id: {voidExtrusionId.Value}).");
     }
 
@@ -1010,10 +1136,14 @@ public static class EditFamilyGeometryHandler
         if (string.IsNullOrWhiteSpace(request.ParameterName))
             throw new ArgumentException("Para 'SetFamilyParameter' se requiere 'parameterName'.");
 
-        // Atajo para ejecutar la configuración completa del quiebre desde el enum existente 'SetFamilyParameter'
+        // Atajos para configurar quiebre o perfil inclinado desde 'SetFamilyParameter'
         if (request.ParameterName.Equals("ConfigureSweptBlendDetour", StringComparison.OrdinalIgnoreCase))
         {
             return ExecuteConfigureSweptBlendDetour(uidoc, doc, request);
+        }
+        if (request.ParameterName.Equals("ConfigureFrontal125Slanted", StringComparison.OrdinalIgnoreCase))
+        {
+            return ExecuteConfigureFrontal125Slanted(uidoc, doc, request);
         }
 
         var famMgr = doc.FamilyManager
@@ -1029,8 +1159,16 @@ public static class EditFamilyGeometryHandler
                 foreach (var id in ids)
                 {
                     var elem = doc.GetElement(id);
-                    var param = elem?.LookupParameter(request.ParameterName)
-                        ?? throw new InvalidOperationException(
+                    Parameter? param = null;
+                    if (elem != null && request.ParameterName.StartsWith("BuiltInParameter:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var bipName = request.ParameterName.Substring("BuiltInParameter:".Length).Trim();
+                        if (Enum.TryParse<BuiltInParameter>(bipName, ignoreCase: true, out var bip))
+                            param = elem.get_Parameter(bip);
+                    }
+                    param ??= elem?.LookupParameter(request.ParameterName);
+                    if (param == null)
+                        throw new InvalidOperationException(
                             $"No se encontró el parámetro '{request.ParameterName}' en el elemento {id.Value}.");
 
                     if (!string.IsNullOrWhiteSpace(request.Formula))
@@ -1615,5 +1753,995 @@ public static class EditFamilyGeometryHandler
             Message = message,
             UpdatedBoundingBox = bb
         };
+    }
+
+    // =====================================================================
+    // Anclaje vertical superior del perfil de quiebre a 'Y Sup'
+    // =====================================================================
+
+    private static FamilySymbol? ResolveSweptBlendProfileSymbol(Document doc, SweptBlend sb)
+    {
+        FamilySymbol? sym = sb.BottomProfileSymbol?.Profile;
+        if (sym == null)
+        {
+            var p1Id = sb.get_Parameter(BuiltInParameter.PROFILE1_FAM_TYPE)?.AsElementId();
+            if (p1Id != null && p1Id != ElementId.InvalidElementId)
+                sym = doc.GetElement(p1Id) as FamilySymbol;
+        }
+        return sym;
+    }
+
+    private static bool TryAnchorProfileTopToYSup(
+        Document hostDoc,
+        Family profileFamily,
+        double ySupFeet,
+        out string trace)
+    {
+        trace = "No iniciado";
+        Document? profDoc = null;
+        try
+        {
+            profDoc = hostDoc.EditFamily(profileFamily);
+            if (profDoc == null)
+            {
+                trace = "EditFamily devolvió null";
+                return false;
+            }
+
+            var profFamMgr = profDoc.FamilyManager;
+            if (profFamMgr == null)
+            {
+                trace = "Perfil sin FamilyManager";
+                return false;
+            }
+
+            var profPlanView = new FilteredElementCollector(profDoc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .FirstOrDefault(v => !v.IsTemplate);
+            if (profPlanView == null)
+            {
+                trace = "Perfil sin ViewPlan";
+                return false;
+            }
+
+            var profRefPlanes = new FilteredElementCollector(profDoc)
+                .OfClass(typeof(ReferencePlane))
+                .Cast<ReferencePlane>()
+                .ToList();
+
+            bool alreadyAnchored = profRefPlanes.Any(r => r.Name.Equals("Post_Top_Y", StringComparison.OrdinalIgnoreCase)) &&
+                                   profRefPlanes.Any(r => r.Name.Equals("Post_Bottom_Y", StringComparison.OrdinalIgnoreCase)) &&
+                                   profFamMgr.get_Parameter("Y Sup") != null;
+            if (alreadyAnchored)
+            {
+                trace = "Perfil anidado ya anclado previamente a 'Y Sup'";
+                return true;
+            }
+
+            var heightNestedParam = profFamMgr.get_Parameter("Height");
+            if (heightNestedParam == null)
+            {
+                trace = "El perfil anidado no contiene parámetro 'Height'";
+                return false;
+            }
+
+            var detailCurves = new FilteredElementCollector(profDoc)
+                .OfClass(typeof(CurveElement))
+                .Cast<CurveElement>()
+                .Where(c => c is DetailCurve && c.GeometryCurve != null && c.GeometryCurve.IsBound)
+                .ToList();
+
+            if (detailCurves.Count < 4)
+            {
+                trace = $"Perfil con insuficientes curvas de detalle ({detailCurves.Count})";
+                return false;
+            }
+
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minY = double.MaxValue, maxY = double.MinValue;
+            var horizCurveIds = new HashSet<ElementId>();
+            var topCurves = new List<CurveElement>();
+            var bottomCurves = new List<CurveElement>();
+
+            foreach (var ce in detailCurves)
+            {
+                var p0 = ce.GeometryCurve.GetEndPoint(0);
+                var p1 = ce.GeometryCurve.GetEndPoint(1);
+                minX = Math.Min(minX, Math.Min(p0.X, p1.X));
+                maxX = Math.Max(maxX, Math.Max(p0.X, p1.X));
+                minY = Math.Min(minY, Math.Min(p0.Y, p1.Y));
+                maxY = Math.Max(maxY, Math.Max(p0.Y, p1.Y));
+            }
+
+            double currentSpanY = maxY - minY;
+            if (currentSpanY <= 1e-4 || Math.Abs(ySupFeet) <= 1e-4)
+            {
+                trace = "Altura de perfil o 'Y Sup' demasiado pequeña";
+                return false;
+            }
+
+            foreach (var ce in detailCurves)
+            {
+                var p0 = ce.GeometryCurve.GetEndPoint(0);
+                var p1 = ce.GeometryCurve.GetEndPoint(1);
+                if (Math.Abs(p1.Y - p0.Y) < 1e-5 && Math.Abs(p1.X - p0.X) > 1e-5)
+                {
+                    horizCurveIds.Add(ce.Id);
+                    if (Math.Abs(p0.Y - maxY) < 1e-4) topCurves.Add(ce);
+                    if (Math.Abs(p0.Y - minY) < 1e-4) bottomCurves.Add(ce);
+                }
+            }
+
+            if (topCurves.Count == 0 || bottomCurves.Count == 0)
+            {
+                trace = $"No se identificaron bordes horizontales superior/inferior ({topCurves.Count}/{bottomCurves.Count})";
+                return false;
+            }
+
+            var rpCenterY = profRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.Y) > 0.99 && r.Name.Equals("Center (Front/Back)", StringComparison.OrdinalIgnoreCase))
+                ?? profRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.Y) > 0.99 && Math.Abs(r.BubbleEnd.Y) < 1e-4);
+            if (rpCenterY == null)
+            {
+                trace = "No se encontró plano horizontal central Y=0 en el perfil";
+                return false;
+            }
+
+            var horizPlaneIds = profRefPlanes
+                .Where(r => Math.Abs(r.Normal.Y) > 0.99)
+                .Select(r => r.Id)
+                .ToHashSet();
+
+            using (var profTrans = new Transaction(profDoc, "MCP: Anclar borde superior del perfil a Y Sup"))
+            {
+                var fho = profTrans.GetFailureHandlingOptions();
+                fho.SetFailuresPreprocessor(new RollbackOnErrorFailuresPreprocessor());
+                fho.SetClearAfterRollback(true);
+                profTrans.SetFailureHandlingOptions(fho);
+
+                profTrans.Start();
+
+                var origProfType = profFamMgr.CurrentType ?? profFamMgr.NewType("AVP-Perfil Tapajunta Posterior");
+                var ySupNestedParam = profFamMgr.get_Parameter("Y Sup")
+                    ?? profFamMgr.AddParameter("Y Sup", GroupTypeId.Geometry, SpecTypeId.Length, false);
+
+                foreach (FamilyType ft in profFamMgr.Types)
+                {
+                    if (string.IsNullOrWhiteSpace(ft.Name)) continue;
+                    profFamMgr.CurrentType = ft;
+                    profFamMgr.Set(ySupNestedParam, ySupFeet);
+                }
+                profFamMgr.CurrentType = origProfType;
+                profFamMgr.Set(ySupNestedParam, ySupFeet);
+
+                double origHeightVal = origProfType.AsDouble(heightNestedParam) ?? currentSpanY;
+
+                // Eliminar únicamente cotas/bloqueos verticales previos ligados a Height o a alineaciones en Y=0/Height
+                var dimsToDelete = new List<ElementId>();
+                var allDims = new FilteredElementCollector(profDoc)
+                    .OfClass(typeof(Dimension))
+                    .Cast<Dimension>()
+                    .ToList();
+
+                foreach (var d in allDims)
+                {
+                    if (ShouldDeleteVerticalProfileDimension(d, horizCurveIds, horizPlaneIds))
+                        dimsToDelete.Add(d.Id);
+                }
+
+                if (dimsToDelete.Count > 0)
+                    profDoc.Delete(dimsToDelete);
+
+                foreach (var ce in detailCurves)
+                {
+                    if (ce.Pinned) ce.Pinned = false;
+                }
+
+                double deltaY = ySupFeet - maxY;
+                if (Math.Abs(deltaY) > 1e-6)
+                {
+                    ElementTransformUtils.MoveElements(profDoc, detailCurves.Select(c => c.Id).ToList(), new XYZ(0.0, deltaY, 0.0));
+                }
+
+                double yBottomFeet = ySupFeet - currentSpanY;
+
+                ReferencePlane CreateProfileHorizPlane(double yValFeet, string rpName)
+                {
+                    var rp = profDoc.FamilyCreate.NewReferencePlane(
+                        new XYZ(maxX + 4.0, yValFeet, 0.0),
+                        new XYZ(minX - 4.0, yValFeet, 0.0),
+                        XYZ.BasisZ,
+                        profPlanView);
+                    rp.Name = rpName;
+                    return rp;
+                }
+
+                var rpTop = CreateProfileHorizPlane(ySupFeet, "Post_Top_Y");
+                var rpBottom = CreateProfileHorizPlane(yBottomFeet, "Post_Bottom_Y");
+
+                profDoc.Regenerate();
+
+                double dimX1 = maxX + 1.0;
+                double dimX2 = maxX + 2.0;
+
+                var refsYSup = new ReferenceArray();
+                refsYSup.Append(rpCenterY.GetReference());
+                refsYSup.Append(rpTop.GetReference());
+                var dimYSup = profDoc.FamilyCreate.NewLinearDimension(
+                    profPlanView,
+                    Line.CreateBound(new XYZ(dimX1, 0.0, 0.0), new XYZ(dimX1, ySupFeet, 0.0)),
+                    refsYSup);
+                dimYSup.FamilyLabel = ySupNestedParam;
+
+                var refsHeight = new ReferenceArray();
+                refsHeight.Append(rpTop.GetReference());
+                refsHeight.Append(rpBottom.GetReference());
+                var dimHeight = profDoc.FamilyCreate.NewLinearDimension(
+                    profPlanView,
+                    Line.CreateBound(new XYZ(dimX2, ySupFeet, 0.0), new XYZ(dimX2, yBottomFeet, 0.0)),
+                    refsHeight);
+                dimHeight.FamilyLabel = heightNestedParam;
+
+                foreach (var tc in topCurves)
+                {
+                    var cRef = tc.GeometryCurve.Reference ?? new Reference(tc);
+                    profDoc.FamilyCreate.NewAlignment(profPlanView, rpTop.GetReference(), cRef);
+                }
+
+                foreach (var bc in bottomCurves)
+                {
+                    var cRef = bc.GeometryCurve.Reference ?? new Reference(bc);
+                    profDoc.FamilyCreate.NewAlignment(profPlanView, rpBottom.GetReference(), cRef);
+                }
+
+                profDoc.Regenerate();
+
+                // Auto-verificación interna en profDoc: variar Height y confirmar que Top queda fijo y Bottom baja
+                if (!heightNestedParam.IsDeterminedByFormula)
+                {
+                    double deltaTest = UnitConverter.MetersToFeet(0.30);
+                    profFamMgr.Set(heightNestedParam, origHeightVal + deltaTest);
+                    profDoc.Regenerate();
+
+                    double testTopY = topCurves[0].GeometryCurve.GetEndPoint(0).Y;
+                    double testBottomY = bottomCurves[0].GeometryCurve.GetEndPoint(0).Y;
+                    double expectedTestBottomY = ySupFeet - (origHeightVal + deltaTest);
+
+                    profFamMgr.Set(heightNestedParam, origHeightVal);
+                    profDoc.Regenerate();
+
+                    if (Math.Abs(testTopY - ySupFeet) > 1e-3 || Math.Abs(testBottomY - expectedTestBottomY) > 1e-3)
+                    {
+                        profTrans.RollBack();
+                        trace = $"Verificación de flexión en perfil falló (top={UnitConverter.FeetToMeters(testTopY):F3}, bottom={UnitConverter.FeetToMeters(testBottomY):F3})";
+                        return false;
+                    }
+                }
+
+                if (profTrans.Commit() != TransactionStatus.Committed)
+                {
+                    trace = "La transacción en la familia de perfil no se confirmó";
+                    return false;
+                }
+            }
+
+            profDoc.LoadFamily(hostDoc, new DetourFamilyLoadOptions());
+            trace = "Perfil anidado actualizado y recargado con tope en 'Y Sup'";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            trace = $"Excepción al actualizar perfil anidado: {ex.Message}";
+            RevitExternalEventHandler.LogTrace($"TryAnchorProfileTopToYSup warning: {ex}");
+            return false;
+        }
+        finally
+        {
+            if (profDoc != null)
+            {
+                try { profDoc.Close(false); } catch { }
+            }
+        }
+    }
+
+    private static bool ShouldDeleteVerticalProfileDimension(
+        Dimension d,
+        HashSet<ElementId> horizCurveIds,
+        HashSet<ElementId> horizPlaneIds)
+    {
+        string? label = null;
+        try { label = d.FamilyLabel?.Definition?.Name; } catch { }
+
+        if (!string.IsNullOrEmpty(label))
+            return label.Equals("Height", StringComparison.OrdinalIgnoreCase);
+
+        if (d.DimensionShape != DimensionShape.Linear || d.AreSegmentsEqual == true)
+            return false;
+
+        if (d.Value.HasValue && Math.Abs(d.Value.Value) > 1e-6)
+            return false;
+
+        try
+        {
+            if (d.Curve is Line dimLine && Math.Abs(dimLine.Direction.Y) > 0.9)
+                return true;
+        }
+        catch { }
+
+        if (d.References != null && d.References.Size >= 2)
+        {
+            bool allHorizontal = true;
+            foreach (Reference r in d.References)
+            {
+                if (!horizCurveIds.Contains(r.ElementId) && !horizPlaneIds.Contains(r.ElementId))
+                {
+                    allHorizontal = false;
+                    break;
+                }
+            }
+            if (allHorizontal) return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryApplySweptBlendVerticalOffsetsFallback(
+        FamilyManager famMgr,
+        SweptBlend sb,
+        FamilyParameter ySupParam,
+        FamilyParameter heightPostParam,
+        FamilyParameter? gapVParam,
+        ref string anchorNote)
+    {
+        var p1 = sb.get_Parameter(BuiltInParameter.PROFILE1_OFFSET_Y);
+        var p2 = sb.get_Parameter(BuiltInParameter.PROFILE2_OFFSET_Y);
+        if (p1 == null || p2 == null || !famMgr.CanElementParameterBeAssociated(p1) || !famMgr.CanElementParameterBeAssociated(p2))
+            return false;
+
+        var a1 = famMgr.GetAssociatedFamilyParameter(p1);
+        var a2 = famMgr.GetAssociatedFamilyParameter(p2);
+        bool gapOnFirst = gapVParam != null && a1?.Id == gapVParam.Id && a2?.Id != gapVParam.Id;
+
+        var offBaseParam = famMgr.get_Parameter("Post Offset V Base")
+            ?? famMgr.AddParameter("Post Offset V Base", GroupTypeId.Constraints, SpecTypeId.Length, true);
+        var offSlopeParam = famMgr.get_Parameter("Post Offset V Slope")
+            ?? famMgr.AddParameter("Post Offset V Slope", GroupTypeId.Constraints, SpecTypeId.Length, true);
+
+        bool hasBarrera2 = famMgr.get_Parameter("Barrera 2.0") != null && famMgr.get_Parameter("Height") != null;
+        string topExpr = hasBarrera2 ? "if(Barrera 2.0, Y Sup, Height)" : "Y Sup";
+
+        famMgr.SetFormula(offBaseParam, $"{topExpr} - Height Post");
+        famMgr.SetFormula(offSlopeParam, gapVParam != null ? $"{topExpr} - Height Post + Gap V" : $"{topExpr} - Height Post");
+
+        famMgr.AssociateElementParameterToFamilyParameter(gapOnFirst ? p1 : p2, offSlopeParam);
+        famMgr.AssociateElementParameterToFamilyParameter(gapOnFirst ? p2 : p1, offBaseParam);
+
+        anchorNote = $"SweptBlend Vertical Profile Offset anclado a '{topExpr} - Height Post' (crecimiento hacia abajo)";
+        return true;
+    }
+
+    // =====================================================================
+    // Configuración de placa frontal 'Barrera 1.25' (únicamente inclinada,
+    // altura compartida con 'Exterior' creciendo desde arriba hacia abajo)
+    // =====================================================================
+
+    private static EditFamilyGeometryResponse ExecuteConfigureFrontal125Slanted(
+        UIDocument uidoc,
+        Document doc,
+        EditFamilyGeometryRequest request)
+    {
+        var famMgr = doc.FamilyManager
+            ?? throw new InvalidOperationException("El documento no contiene un FamilyManager.");
+
+        var visBarrera125 = famMgr.get_Parameter("Barrera 1.25");
+        SweptBlend? sb = null;
+        if (request.ElementId.HasValue)
+        {
+            sb = doc.GetElement(new ElementId(request.ElementId.Value)) as SweptBlend;
+        }
+        else if (request.ElementIds is { Count: > 0 })
+        {
+            sb = doc.GetElement(new ElementId(request.ElementIds[0])) as SweptBlend;
+        }
+        else if (visBarrera125 != null)
+        {
+            sb = new FilteredElementCollector(doc)
+                .OfClass(typeof(SweptBlend))
+                .Cast<SweptBlend>()
+                .FirstOrDefault(s => famMgr.GetAssociatedFamilyParameter(s.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM))?.Id == visBarrera125.Id);
+        }
+
+        if (sb == null)
+            throw new InvalidOperationException("No se encontró el SweptBlend correspondiente a 'Barrera 1.25'.");
+
+        var heightParam = famMgr.get_Parameter("Height")
+            ?? throw new InvalidOperationException("No se encontró el parámetro de familia 'Height'.");
+        var heightPostParam = famMgr.get_Parameter("Height Post")
+            ?? throw new InvalidOperationException("No se encontró el parámetro de familia 'Height Post'.");
+        var thicknessParam = famMgr.get_Parameter("Thickness")
+            ?? throw new InvalidOperationException("No se encontró el parámetro de familia 'Thickness'.");
+        var gapVParam = famMgr.get_Parameter("Gap V");
+
+        var origType = famMgr.CurrentType
+            ?? throw new InvalidOperationException("La familia activa no tiene un tipo actual.");
+
+        double topHeightFeet = origType.AsDouble(heightParam) ?? UnitConverter.MetersToFeet(1.31);
+        double heightPostFeet = origType.AsDouble(heightPostParam) ?? UnitConverter.MetersToFeet(1.30);
+        double thicknessFeet = origType.AsDouble(thicknessParam) ?? UnitConverter.MetersToFeet(0.01);
+
+        var origSymbol = ResolveSweptBlendProfileSymbol(doc, sb)
+            ?? throw new InvalidOperationException($"No se pudo resolver el perfil del SweptBlend {sb.Id.Value}.");
+
+        string symbolName = origSymbol.Name;
+        var profileFamily = origSymbol.Family;
+        string profileFamilyName = profileFamily.Name;
+
+        // 1. Actualizar familia de perfil anidada fuera de la Transaction anfitriona
+        var attempts = new (bool UseEndpointDims, bool AlignSlanted)[]
+        {
+            (false, false),
+            (false, true),
+            (true, false)
+        };
+        var failLogs = new List<string>();
+        string profLog = "";
+        foreach (var (useEndDims, alignSlant) in attempts)
+        {
+            string res = TryConfigureFrontal125Profile(
+                doc, profileFamily, topHeightFeet, heightPostFeet, thicknessFeet, useEndDims, alignSlant);
+            if (!res.StartsWith("FAIL:", StringComparison.Ordinal))
+            {
+                profLog = res;
+                break;
+            }
+            failLogs.Add(res);
+        }
+
+        if (string.IsNullOrEmpty(profLog))
+            throw new InvalidOperationException($"No se pudo actualizar el perfil '{profileFamilyName}': {string.Join(" || ", failLogs)}");
+
+        BoundingBoxMetersDto? sbBb;
+        using (var trans = new Transaction(doc, "MCP: Configurar placa inclinada continua Barrera 1.25"))
+        {
+            trans.Start();
+
+            sb = doc.GetElement(sb.Id) as SweptBlend
+                ?? throw new InvalidOperationException($"No se recuperó el SweptBlend {sb.Id.Value} tras recargar el perfil.");
+
+            var updatedSymbol = new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(s => s.Family.Name.Equals(profileFamilyName, StringComparison.OrdinalIgnoreCase) &&
+                                     s.Name.Equals(symbolName, StringComparison.OrdinalIgnoreCase))
+                ?? ResolveSweptBlendProfileSymbol(doc, sb)
+                ?? throw new InvalidOperationException($"No se encontró el FamilySymbol '{symbolName}' tras recargar.");
+
+            void EnsureAssoc(string paramNameOnSymbol, FamilyParameter hostFamParam)
+            {
+                var p = updatedSymbol.LookupParameter(paramNameOnSymbol);
+                if (p == null || p.IsReadOnly || !famMgr.CanElementParameterBeAssociated(p))
+                    return;
+                if (famMgr.GetAssociatedFamilyParameter(p)?.Id != hostFamParam.Id)
+                    famMgr.AssociateElementParameterToFamilyParameter(p, hostFamParam);
+            }
+
+            EnsureAssoc("Top Height", heightParam);
+            EnsureAssoc("Height", heightPostParam);
+            EnsureAssoc("Thickness", thicknessParam);
+
+            if (gapVParam != null)
+            {
+                var p1 = sb.get_Parameter(BuiltInParameter.PROFILE1_OFFSET_Y);
+                var p2 = sb.get_Parameter(BuiltInParameter.PROFILE2_OFFSET_Y);
+                bool gapAssociated = (p1 != null && famMgr.GetAssociatedFamilyParameter(p1)?.Id == gapVParam.Id) ||
+                                     (p2 != null && famMgr.GetAssociatedFamilyParameter(p2)?.Id == gapVParam.Id);
+                if (!gapAssociated && p2 != null && famMgr.CanElementParameterBeAssociated(p2))
+                    famMgr.AssociateElementParameterToFamilyParameter(p2, gapVParam);
+            }
+
+            doc.Regenerate();
+            sbBb = InspectFamilyHandler.BuildBoundingBoxMeters(sb);
+            trans.Commit();
+        }
+
+        return BuildResponse("ConfigureFrontal125Slanted", doc, new List<ElementId> { sb.Id },
+            $"Perfil '{symbolName}' de Barrera 1.25 ({sb.Id.Value}) convertido en placa recta inclinada continua " +
+            $"(sin tramo vertical inferior): {profLog}. Top Height -> 'Height', Height -> 'Height Post', Thickness -> 'Thickness'. " +
+            $"Z actual = [{sbBb?.Min.Z:F4} m, {sbBb?.Max.Z:F4} m], Y actual = [{sbBb?.Min.Y:F4} m, {sbBb?.Max.Y:F4} m].");
+    }
+
+    private static string TryConfigureFrontal125Profile(
+        Document hostDoc,
+        Family profileFamily,
+        double topHeightFeet,
+        double heightPostFeet,
+        double thicknessFeet,
+        bool useEndpointDimensionsFallback,
+        bool alignSlantedEndpoints = false)
+    {
+        Document? profDoc = null;
+        try
+        {
+            profDoc = hostDoc.EditFamily(profileFamily);
+            if (profDoc == null)
+                return "FAIL: EditFamily devolvió null.";
+
+            var profFamMgr = profDoc.FamilyManager;
+            if (profFamMgr == null)
+                return "FAIL: El perfil no contiene FamilyManager.";
+
+            var profPlanView = new FilteredElementCollector(profDoc)
+                .OfClass(typeof(ViewPlan))
+                .Cast<ViewPlan>()
+                .FirstOrDefault(v => !v.IsTemplate);
+            if (profPlanView == null)
+                return "FAIL: No se encontró vista de planta en el perfil.";
+
+            var allDetailCurves = new FilteredElementCollector(profDoc)
+                .OfClass(typeof(CurveElement))
+                .Cast<CurveElement>()
+                .Where(c => c is DetailCurve)
+                .ToList();
+
+            var detailCurves = allDetailCurves
+                .Where(c => c.GeometryCurve is Line && c.GeometryCurve.IsBound)
+                .ToList();
+
+            RevitExternalEventHandler.LogTrace(
+                $"Frontal125 inspect: types={profFamMgr.Types.Size}, params={profFamMgr.Parameters.Size}, allCurves={allDetailCurves.Count}, lines={detailCurves.Count}");
+
+            var inclinedLines = detailCurves
+                .Where(c =>
+                {
+                    var p0 = c.GeometryCurve.GetEndPoint(0);
+                    var p1 = c.GeometryCurve.GetEndPoint(1);
+                    return Math.Abs(p1.Y - p0.Y) > UnitConverter.MetersToFeet(0.20) &&
+                           Math.Abs(p1.X - p0.X) > UnitConverter.MetersToFeet(0.01);
+                })
+                .OrderByDescending(c => c.GeometryCurve.Length)
+                .Take(2)
+                .ToList();
+
+            if (inclinedLines.Count < 2)
+                return $"FAIL: Se esperaban al menos 2 líneas inclinadas principales en el perfil (encontradas: {inclinedLines.Count}).";
+
+            double yMaxAll = double.MinValue;
+            double yMinAll = double.MaxValue;
+            foreach (var ce in detailCurves)
+            {
+                var p0 = ce.GeometryCurve.GetEndPoint(0);
+                var p1 = ce.GeometryCurve.GetEndPoint(1);
+                yMaxAll = Math.Max(yMaxAll, Math.Max(p0.Y, p1.Y));
+                yMinAll = Math.Min(yMinAll, Math.Min(p0.Y, p1.Y));
+            }
+
+            static (XYZ Top, XYZ Bot) OrientTopBottom(Curve c)
+            {
+                var p0 = c.GetEndPoint(0);
+                var p1 = c.GetEndPoint(1);
+                return p0.Y >= p1.Y ? (p0, p1) : (p1, p0);
+            }
+
+            static double EvalXAtY((XYZ Top, XYZ Bot) seg, double y) =>
+                seg.Top.X + ((seg.Bot.X - seg.Top.X) / (seg.Bot.Y - seg.Top.Y)) * (y - seg.Top.Y);
+
+            var segA = OrientTopBottom(inclinedLines[0].GeometryCurve);
+            var segB = OrientTopBottom(inclinedLines[1].GeometryCurve);
+
+            double xTopA = EvalXAtY(segA, yMaxAll);
+            double xTopB = EvalXAtY(segB, yMaxAll);
+            if (Math.Abs(xTopA) > Math.Abs(xTopB))
+            {
+                (segA, segB) = (segB, segA);
+                (xTopA, xTopB) = (xTopB, xTopA);
+            }
+
+            double xBotA = EvalXAtY(segA, yMinAll);
+            double spanYOld = yMaxAll - yMinAll;
+            if (spanYOld <= 1e-4)
+                return "FAIL: Altura geométrica inválida en el perfil existente.";
+
+            double dirSign = xTopA >= 0 ? 1.0 : -1.0;
+            double topOffsetAbs = Math.Abs(xTopA);
+            double signedSlopeK = ((xBotA - xTopA) * dirSign) / spanYOld;
+            double cosTheta = 1.0 / Math.Sqrt(1.0 + signedSlopeK * signedSlopeK);
+            double horizWidthOld = Math.Abs(xTopB - xTopA);
+            double perpThickMeasured = horizWidthOld * cosTheta;
+            double baseThicknessFeet = Math.Abs(perpThickMeasured - thicknessFeet) < UnitConverter.MetersToFeet(0.002)
+                ? thicknessFeet
+                : perpThickMeasured;
+
+            double slopeExact = Math.Round(signedSlopeK, 9);
+            string slopeLiteral = slopeExact.ToString("F9", System.Globalization.CultureInfo.InvariantCulture);
+
+            var profRefPlanes = new FilteredElementCollector(profDoc)
+                .OfClass(typeof(ReferencePlane))
+                .Cast<ReferencePlane>()
+                .ToList();
+
+            var rpCenterX = profRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && r.Name.Equals("Center (Left/Right)", StringComparison.OrdinalIgnoreCase))
+                ?? profRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.X) > 0.99 && Math.Abs(r.BubbleEnd.X) < 1e-4);
+            var rpCenterY = profRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.Y) > 0.99 && r.Name.Equals("Center (Front/Back)", StringComparison.OrdinalIgnoreCase))
+                ?? profRefPlanes.FirstOrDefault(r => Math.Abs(r.Normal.Y) > 0.99 && Math.Abs(r.BubbleEnd.Y) < 1e-4);
+
+            if (rpCenterX == null || rpCenterY == null)
+                return "FAIL: No se encontraron planos de referencia centrales en el perfil.";
+
+            FamilyParameter pTopHeight, pHeight, pThick, pTopOffsetX, pBotOffsetX, pHorizThick;
+            FamilyParameter? pTopOutOffsetX = null, pBotOutOffsetX = null;
+            ElementId topLineId, rightLineId, botLineId, leftLineId;
+
+            string modeTag = useEndpointDimensionsFallback ? "EndpointDims" : (alignSlantedEndpoints ? "EndpointAlign+Slanted" : "EndpointAlign");
+            var createPreproc = new RollbackOnErrorFailuresPreprocessor();
+            using (var profTrans = new Transaction(profDoc, "MCP: Perfil Frontal 1.25 inclinado continuo"))
+            {
+                var fho = profTrans.GetFailureHandlingOptions();
+                fho.SetFailuresPreprocessor(createPreproc);
+                fho.SetClearAfterRollback(true);
+                profTrans.SetFailureHandlingOptions(fho);
+
+                profTrans.Start();
+
+                var origProfType = profFamMgr.CurrentType ?? profFamMgr.NewType("FRONTAL 1.25");
+
+                FamilyParameter GetOrCreateLengthParam(string name)
+                {
+                    var fp = profFamMgr.get_Parameter(name)
+                        ?? profFamMgr.AddParameter(name, GroupTypeId.Geometry, SpecTypeId.Length, false);
+                    if (!string.IsNullOrEmpty(fp.Formula))
+                        profFamMgr.SetFormula(fp, null);
+                    return fp;
+                }
+
+                pTopHeight = GetOrCreateLengthParam("Top Height");
+                pHeight = GetOrCreateLengthParam("Height");
+                pThick = GetOrCreateLengthParam("Thickness");
+                pTopOffsetX = GetOrCreateLengthParam("Top Offset X");
+                pBotOffsetX = GetOrCreateLengthParam("Bottom Offset X");
+                pHorizThick = GetOrCreateLengthParam("Horiz Thickness");
+                pTopOutOffsetX = useEndpointDimensionsFallback ? GetOrCreateLengthParam("Top Outer Offset X") : null;
+                pBotOutOffsetX = useEndpointDimensionsFallback ? GetOrCreateLengthParam("Bottom Outer Offset X") : null;
+
+                foreach (FamilyType ft in profFamMgr.Types)
+                {
+                    if (string.IsNullOrWhiteSpace(ft.Name)) continue;
+                    profFamMgr.CurrentType = ft;
+                    profFamMgr.Set(pTopHeight, topHeightFeet);
+                    profFamMgr.Set(pHeight, heightPostFeet);
+                    profFamMgr.Set(pThick, baseThicknessFeet);
+                    profFamMgr.Set(pTopOffsetX, topOffsetAbs);
+                }
+                profFamMgr.CurrentType = origProfType;
+                profFamMgr.Set(pTopHeight, topHeightFeet);
+                profFamMgr.Set(pHeight, heightPostFeet);
+                profFamMgr.Set(pThick, baseThicknessFeet);
+                profFamMgr.Set(pTopOffsetX, topOffsetAbs);
+
+                profFamMgr.SetFormula(pBotOffsetX, $"Top Offset X + ({slopeLiteral}) * Height");
+                profFamMgr.SetFormula(pHorizThick, $"Thickness * sqrt(1 + ({slopeLiteral}) * ({slopeLiteral}))");
+                if (useEndpointDimensionsFallback)
+                {
+                    profFamMgr.SetFormula(pTopOutOffsetX!, "Top Offset X + Horiz Thickness");
+                    profFamMgr.SetFormula(pBotOutOffsetX!, "Bottom Offset X + Horiz Thickness");
+                }
+
+                profDoc.Regenerate();
+
+                // Limpiar dimensiones, todas las curvas de detalle y planos auxiliares previos
+                var oldDimIds = new FilteredElementCollector(profDoc)
+                    .OfClass(typeof(Dimension))
+                    .Select(e => e.Id)
+                    .ToList();
+                if (oldDimIds.Count > 0) profDoc.Delete(oldDimIds);
+
+                foreach (var ce in allDetailCurves)
+                {
+                    if (ce.Pinned) ce.Pinned = false;
+                }
+                if (allDetailCurves.Count > 0)
+                    profDoc.Delete(allDetailCurves.Select(c => c.Id).ToList());
+
+                var oldUnpinnedPlaneIds = profRefPlanes
+                    .Where(r => r.Id != rpCenterX.Id && r.Id != rpCenterY.Id && !r.Pinned)
+                    .Select(r => r.Id)
+                    .ToList();
+                if (oldUnpinnedPlaneIds.Count > 0)
+                {
+                    try { profDoc.Delete(oldUnpinnedPlaneIds); } catch { }
+                }
+
+                double botOffsetXAbs = profFamMgr.CurrentType?.AsDouble(pBotOffsetX) ?? (topOffsetAbs + slopeExact * heightPostFeet);
+                double horizThickCur = profFamMgr.CurrentType?.AsDouble(pHorizThick) ?? (baseThicknessFeet * Math.Sqrt(1.0 + slopeExact * slopeExact));
+
+                double yTopCur = topHeightFeet;
+                double yBotCur = topHeightFeet - heightPostFeet;
+                double xTopInCur = dirSign * topOffsetAbs;
+                double xTopOutCur = dirSign * (topOffsetAbs + horizThickCur);
+                double xBotInCur = dirSign * botOffsetXAbs;
+                double xBotOutCur = dirSign * (botOffsetXAbs + horizThickCur);
+
+                RevitExternalEventHandler.LogTrace(
+                    $"Frontal125 coords ({modeTag}): slope={slopeLiteral}, rpCX=({rpCenterX.BubbleEnd.X:F6},{rpCenterX.FreeEnd.X:F6}), rpCY=({rpCenterY.BubbleEnd.Y:F6},{rpCenterY.FreeEnd.Y:F6}), topOffset={topOffsetAbs:F9}, botOffset={botOffsetXAbs:F9}, horizThick={horizThickCur:F9}");
+
+                double maxAllX = Math.Max(Math.Max(xTopInCur, xTopOutCur), Math.Max(xBotInCur, xBotOutCur));
+                double minAllX = Math.Min(Math.Min(xTopInCur, xTopOutCur), Math.Min(xBotInCur, xBotOutCur));
+
+                ReferencePlane CreateHorizPlane(double yVal, string name)
+                {
+                    var rp = profDoc.FamilyCreate.NewReferencePlane(
+                        new XYZ(maxAllX + 3.0, yVal, 0.0),
+                        new XYZ(minAllX - 3.0, yVal, 0.0),
+                        XYZ.BasisZ,
+                        profPlanView);
+                    rp.Name = name;
+                    return rp;
+                }
+
+                var rpTopY = CreateHorizPlane(yTopCur, "Frontal_Top_Y");
+                var rpBotY = CreateHorizPlane(yBotCur, "Frontal_Bottom_Y");
+
+                ReferencePlane CreateVertPlane(double xVal, string name)
+                {
+                    var rp = profDoc.FamilyCreate.NewReferencePlane(
+                        new XYZ(xVal, yTopCur + 3.0, 0.0),
+                        new XYZ(xVal, yBotCur - 3.0, 0.0),
+                        XYZ.BasisZ,
+                        profPlanView);
+                    rp.Name = name;
+                    return rp;
+                }
+
+                ReferencePlane? rpTopInX = null, rpTopOutX = null, rpBotInX = null, rpBotOutX = null;
+                if (!useEndpointDimensionsFallback)
+                {
+                    rpTopInX = CreateVertPlane(xTopInCur, "Frontal_Top_In_X");
+                    rpTopOutX = CreateVertPlane(xTopOutCur, "Frontal_Top_Out_X");
+                    rpBotInX = CreateVertPlane(xBotInCur, "Frontal_Bot_In_X");
+                    rpBotOutX = CreateVertPlane(xBotOutCur, "Frontal_Bot_Out_X");
+                }
+
+                profDoc.Regenerate();
+
+                void AddDim(Reference r1, Reference r2, Line line, FamilyParameter fp)
+                {
+                    var refs = new ReferenceArray();
+                    refs.Append(r1);
+                    refs.Append(r2);
+                    var d = profDoc.FamilyCreate.NewLinearDimension(profPlanView, line, refs);
+                    d.FamilyLabel = fp;
+                }
+
+                double dimRightX = Math.Max(Math.Abs(xTopOutCur), Math.Abs(xBotOutCur)) * dirSign + dirSign * 1.0;
+                AddDim(rpCenterY.GetReference(), rpTopY.GetReference(),
+                    Line.CreateBound(new XYZ(dimRightX, 0.0, 0.0), new XYZ(dimRightX, yTopCur, 0.0)), pTopHeight);
+                AddDim(rpTopY.GetReference(), rpBotY.GetReference(),
+                    Line.CreateBound(new XYZ(dimRightX + dirSign * 0.8, yTopCur, 0.0), new XYZ(dimRightX + dirSign * 0.8, yBotCur, 0.0)), pHeight);
+
+                if (!useEndpointDimensionsFallback)
+                {
+                    AddDim(rpCenterX.GetReference(), rpTopInX!.GetReference(),
+                        Line.CreateBound(new XYZ(0.0, yTopCur + 0.6, 0.0), new XYZ(xTopInCur, yTopCur + 0.6, 0.0)), pTopOffsetX);
+                    AddDim(rpTopInX.GetReference(), rpTopOutX!.GetReference(),
+                        Line.CreateBound(new XYZ(xTopInCur, yTopCur + 1.0, 0.0), new XYZ(xTopOutCur, yTopCur + 1.0, 0.0)), pHorizThick);
+
+                    AddDim(rpCenterX.GetReference(), rpBotInX!.GetReference(),
+                        Line.CreateBound(new XYZ(0.0, yBotCur - 0.6, 0.0), new XYZ(xBotInCur, yBotCur - 0.6, 0.0)), pBotOffsetX);
+                    AddDim(rpBotInX.GetReference(), rpBotOutX!.GetReference(),
+                        Line.CreateBound(new XYZ(xBotInCur, yBotCur - 1.0, 0.0), new XYZ(xBotOutCur, yBotCur - 1.0, 0.0)), pHorizThick);
+                    profDoc.Regenerate();
+                }
+
+                var pTopIn = new XYZ(xTopInCur, yTopCur, 0.0);
+                var pTopOut = new XYZ(xTopOutCur, yTopCur, 0.0);
+                var pBotOut = new XYZ(xBotOutCur, yBotCur, 0.0);
+                var pBotIn = new XYZ(xBotInCur, yBotCur, 0.0);
+
+                var topLine = profDoc.FamilyCreate.NewDetailCurve(profPlanView, Line.CreateBound(pTopIn, pTopOut));
+                var rightLine = profDoc.FamilyCreate.NewDetailCurve(profPlanView, Line.CreateBound(pTopOut, pBotOut));
+                var botLine = profDoc.FamilyCreate.NewDetailCurve(profPlanView, Line.CreateBound(pBotOut, pBotIn));
+                var leftLine = profDoc.FamilyCreate.NewDetailCurve(profPlanView, Line.CreateBound(pBotIn, pTopIn));
+
+                topLineId = topLine.Id;
+                rightLineId = rightLine.Id;
+                botLineId = botLine.Id;
+                leftLineId = leftLine.Id;
+
+                profDoc.Regenerate();
+
+                profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopY.GetReference(), topLine.GeometryCurve.Reference);
+                profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotY.GetReference(), botLine.GeometryCurve.Reference);
+
+                var epTopIn = topLine.GeometryCurve.GetEndPointReference(0);
+                var epTopOut = topLine.GeometryCurve.GetEndPointReference(1);
+                var epBotOut = botLine.GeometryCurve.GetEndPointReference(0);
+                var epBotIn = botLine.GeometryCurve.GetEndPointReference(1);
+
+                if (!useEndpointDimensionsFallback)
+                {
+                    if (epTopIn == null || epTopOut == null || epBotOut == null || epBotIn == null)
+                    {
+                        profTrans.RollBack();
+                        return "FAIL: Referencias de extremo de curva nulas para NewAlignment.";
+                    }
+
+                    profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopInX!.GetReference(), epTopIn);
+                    profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopOutX!.GetReference(), epTopOut);
+                    profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotOutX!.GetReference(), epBotOut);
+                    profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotInX!.GetReference(), epBotIn);
+
+                    if (alignSlantedEndpoints)
+                    {
+                        var rEp0 = rightLine.GeometryCurve.GetEndPointReference(0);
+                        var rEp1 = rightLine.GeometryCurve.GetEndPointReference(1);
+                        var lEp0 = leftLine.GeometryCurve.GetEndPointReference(0);
+                        var lEp1 = leftLine.GeometryCurve.GetEndPointReference(1);
+                        if (rEp0 != null && rEp1 != null && lEp0 != null && lEp1 != null)
+                        {
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopOutX!.GetReference(), rEp0);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopY.GetReference(), rEp0);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotOutX!.GetReference(), rEp1);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotY.GetReference(), rEp1);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotInX!.GetReference(), lEp0);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpBotY.GetReference(), lEp0);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopInX!.GetReference(), lEp1);
+                            profDoc.FamilyCreate.NewAlignment(profPlanView, rpTopY.GetReference(), lEp1);
+                        }
+                    }
+                }
+                else
+                {
+                    if (epTopIn == null || epTopOut == null || epBotOut == null || epBotIn == null)
+                    {
+                        profTrans.RollBack();
+                        return "FAIL: Referencias de extremo de curva nulas para cotas.";
+                    }
+
+                    AddDim(rpCenterX.GetReference(), epTopIn,
+                        Line.CreateBound(new XYZ(0.0, yTopCur + 0.6, 0.0), new XYZ(xTopInCur, yTopCur + 0.6, 0.0)), pTopOffsetX);
+                    AddDim(rpCenterX.GetReference(), epTopOut,
+                        Line.CreateBound(new XYZ(0.0, yTopCur + 1.1, 0.0), new XYZ(xTopOutCur, yTopCur + 1.1, 0.0)), pTopOutOffsetX!);
+                    AddDim(rpCenterX.GetReference(), epBotIn,
+                        Line.CreateBound(new XYZ(0.0, yBotCur - 0.6, 0.0), new XYZ(xBotInCur, yBotCur - 0.6, 0.0)), pBotOffsetX);
+                    AddDim(rpCenterX.GetReference(), epBotOut,
+                        Line.CreateBound(new XYZ(0.0, yBotCur - 1.1, 0.0), new XYZ(xBotOutCur, yBotCur - 1.1, 0.0)), pBotOutOffsetX!);
+                }
+
+                profDoc.Regenerate();
+
+                if (profTrans.Commit() != TransactionStatus.Committed)
+                {
+                    string errDetail = createPreproc.CapturedErrors.Count > 0
+                        ? string.Join(" | ", createPreproc.CapturedErrors)
+                        : "RolledBack sin mensaje de error capturado";
+                    return $"FAIL: Commit creación falló ({modeTag}): {errDetail}";
+                }
+            }
+
+            // Auto-verificación en transacción separada (se revierte tras validar)
+            var flexPreproc = new RollbackOnErrorFailuresPreprocessor();
+            using (var flexTrans = new Transaction(profDoc, "MCP: Validar flexión Frontal 1.25"))
+            {
+                var fhoFlex = flexTrans.GetFailureHandlingOptions();
+                fhoFlex.SetFailuresPreprocessor(flexPreproc);
+                fhoFlex.SetClearAfterRollback(true);
+                flexTrans.SetFailureHandlingOptions(fhoFlex);
+
+                flexTrans.Start();
+
+                var topCurveElem = (CurveElement)profDoc.GetElement(topLineId);
+                var rightCurveElem = (CurveElement)profDoc.GetElement(rightLineId);
+                var botCurveElem = (CurveElement)profDoc.GetElement(botLineId);
+                var leftCurveElem = (CurveElement)profDoc.GetElement(leftLineId);
+
+                double testDeltaH = UnitConverter.MetersToFeet(0.50);
+                double testDeltaTop = UnitConverter.MetersToFeet(-0.15);
+
+                profFamMgr.Set(pHeight, heightPostFeet + testDeltaH);
+                profDoc.Regenerate();
+
+                double flexH = heightPostFeet + testDeltaH;
+                double expYTop1 = topHeightFeet;
+                double expYBot1 = topHeightFeet - flexH;
+                double expXTopIn1 = dirSign * topOffsetAbs;
+                double expXBotIn1 = dirSign * (topOffsetAbs + slopeExact * flexH);
+
+                var actTopP0 = topCurveElem.GeometryCurve.GetEndPoint(0);
+                var actTopP1 = topCurveElem.GeometryCurve.GetEndPoint(1);
+                var actRightP0 = rightCurveElem.GeometryCurve.GetEndPoint(0);
+                var actRightP1 = rightCurveElem.GeometryCurve.GetEndPoint(1);
+                var actBotP0 = botCurveElem.GeometryCurve.GetEndPoint(0);
+                var actBotP1 = botCurveElem.GeometryCurve.GetEndPoint(1);
+                var actLeftP0 = leftCurveElem.GeometryCurve.GetEndPoint(0);
+                var actLeftP1 = leftCurveElem.GeometryCurve.GetEndPoint(1);
+
+                bool closed1 = actTopP1.DistanceTo(actRightP0) < 1e-4 &&
+                               actRightP1.DistanceTo(actBotP0) < 1e-4 &&
+                               actBotP1.DistanceTo(actLeftP0) < 1e-4 &&
+                               actLeftP1.DistanceTo(actTopP0) < 1e-4;
+
+                if (!closed1 ||
+                    Math.Abs(actTopP0.Y - expYTop1) > 1e-3 || Math.Abs(actTopP0.X - expXTopIn1) > 1e-3 ||
+                    Math.Abs(actBotP1.Y - expYBot1) > 1e-3 || Math.Abs(actBotP1.X - expXBotIn1) > 1e-3)
+                {
+                    flexTrans.RollBack();
+                    return $"FAIL: Flex Height falló (closed={closed1}, top={UnitConverter.FeetToMeters(actTopP0.X):F3},{UnitConverter.FeetToMeters(actTopP0.Y):F3} bot={UnitConverter.FeetToMeters(actBotP1.X):F3},{UnitConverter.FeetToMeters(actBotP1.Y):F3} left0={UnitConverter.FeetToMeters(actLeftP0.X):F3},{UnitConverter.FeetToMeters(actLeftP0.Y):F3}).";
+                }
+
+                profFamMgr.Set(pTopHeight, topHeightFeet + testDeltaTop);
+                profDoc.Regenerate();
+
+                var actTopP0b = topCurveElem.GeometryCurve.GetEndPoint(0);
+                var actBotP1b = botCurveElem.GeometryCurve.GetEndPoint(1);
+                var actLeftP0b = leftCurveElem.GeometryCurve.GetEndPoint(0);
+                var actLeftP1b = leftCurveElem.GeometryCurve.GetEndPoint(1);
+                bool closed2 = actBotP1b.DistanceTo(actLeftP0b) < 1e-4 && actLeftP1b.DistanceTo(actTopP0b) < 1e-4;
+                if (!closed2 ||
+                    Math.Abs(actTopP0b.Y - (topHeightFeet + testDeltaTop)) > 1e-3 ||
+                    Math.Abs(actBotP1b.Y - (topHeightFeet + testDeltaTop - flexH)) > 1e-3)
+                {
+                    flexTrans.RollBack();
+                    return $"FAIL: Flex Top Height falló (closed={closed2}).";
+                }
+
+                flexTrans.RollBack();
+            }
+
+            profDoc.LoadFamily(hostDoc, new DetourFamilyLoadOptions());
+            return $"pendiente={slopeLiteral} ({modeTag}), flex OK";
+        }
+        catch (Exception ex)
+        {
+            RevitExternalEventHandler.LogTrace($"TryConfigureFrontal125Profile error: {ex}");
+            return $"FAIL: {ex.Message}";
+        }
+        finally
+        {
+            if (profDoc != null)
+            {
+                try { profDoc.Close(false); } catch { }
+            }
+        }
+    }
+
+    private sealed class DetourFamilyLoadOptions : IFamilyLoadOptions
+    {
+        public bool OnFamilyFound(bool familyInUse, out bool overwriteParameterValues)
+        {
+            overwriteParameterValues = false;
+            return true;
+        }
+
+        public bool OnSharedFamilyFound(Family sharedFamily, bool familyInUse, out FamilySource source, out bool overwriteParameterValues)
+        {
+            source = FamilySource.Family;
+            overwriteParameterValues = false;
+            return true;
+        }
+    }
+
+    private sealed class RollbackOnErrorFailuresPreprocessor : IFailuresPreprocessor
+    {
+        public List<string> CapturedErrors { get; } = new();
+
+        public FailureProcessingResult PreprocessFailures(FailuresAccessor failuresAccessor)
+        {
+            bool hasError = false;
+            foreach (var fmsg in failuresAccessor.GetFailureMessages())
+            {
+                var sev = fmsg.GetSeverity();
+                if (sev == FailureSeverity.Warning)
+                {
+                    failuresAccessor.DeleteWarning(fmsg);
+                }
+                else if (sev == FailureSeverity.Error)
+                {
+                    string desc = fmsg.GetDescriptionText();
+                    CapturedErrors.Add(desc);
+                    RevitExternalEventHandler.LogTrace($"FailuresPreprocessor Error: {desc}");
+                    hasError = true;
+                }
+            }
+            return hasError ? FailureProcessingResult.ProceedWithRollBack : FailureProcessingResult.Continue;
+        }
     }
 }

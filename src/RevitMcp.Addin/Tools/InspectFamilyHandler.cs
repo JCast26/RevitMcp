@@ -332,7 +332,10 @@ public static class InspectFamilyHandler
                 var assoc = famMgr.GetAssociatedFamilyParameter(p);
                 if (assoc != null)
                 {
-                    dto.AssociatedParameters[p.Definition.Name] = assoc.Definition.Name;
+                    string key = p.Definition.Name;
+                    if (dto.AssociatedParameters.ContainsKey(key))
+                        key = $"{key} ({p.Id.Value})";
+                    dto.AssociatedParameters[key] = assoc.Definition.Name;
                 }
             }
         }
