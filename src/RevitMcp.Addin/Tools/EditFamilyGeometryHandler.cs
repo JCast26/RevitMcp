@@ -38,13 +38,19 @@ public static class EditFamilyGeometryHandler
             "setfamilyparameter" => ExecuteSetParameter(uidoc!, doc, request),
             "deleteelements" => ExecuteDelete(uidoc!, doc, request),
             "combineelements" or "cutgeometry" => ExecuteCombineElements(uidoc!, doc, request),
+            "createreferenceplane" => FamilyParametricTools.ExecuteCreateReferencePlane(uidoc!, doc, request),
+            "createlineardimension" => FamilyParametricTools.ExecuteCreateLinearDimension(uidoc!, doc, request),
+            "alignandlock" => FamilyParametricTools.ExecuteAlignAndLock(uidoc!, doc, request),
+            "managefamilytypes" => FamilyParametricTools.ExecuteManageFamilyTypes(uidoc!, doc, request),
             "configuresweptblenddetour" => ExecuteConfigureSweptBlendDetour(uidoc!, doc, request),
             "configurefrontal125slanted" => ExecuteConfigureFrontal125Slanted(uidoc!, doc, request),
+            "unifybarreramsr" or "unifysoportebaranda" => ExecuteUnifyBarreraMsr(uidoc!, doc, request),
             _ => throw new ArgumentException(
                 $"Operación desconocida '{request.Operation}'. Operaciones soportadas: " +
                 "Move, Rotate, Mirror, SetExtrusionBounds, ScaleProfile, OffsetProfile, " +
                 "ReplaceExtrusionProfile, CreateExtrusion, SetFamilyParameter, DeleteElements, " +
-                "CombineElements, ConfigureSweptBlendDetour, ConfigureFrontal125Slanted.")
+                "CombineElements, CreateReferencePlane, CreateLinearDimension, AlignAndLock, ManageFamilyTypes, " +
+                "ConfigureSweptBlendDetour, ConfigureFrontal125Slanted, UnifyBarreraMsr, UnifySoporteBaranda.")
         };
     }
 
@@ -209,11 +215,13 @@ public static class EditFamilyGeometryHandler
             throw new ArgumentException("Los factores de escala 'scaleX'/'scaleY'/'scaleFactor' deben ser mayores a cero.");
 
         var ids = ResolveTargetIds(uidoc, doc, request);
+        var resultIds = new List<ElementId>(ids.Count);
         bool isUniform = Math.Abs(sx - sy) < 1e-6;
 
         foreach (var id in ids)
         {
-            var sketches = GetEditableSketches(doc, id);
+            ElementId currentId = id;
+            var sketches = GetEditableSketches(doc, currentId);
             foreach (var sketch in sketches)
             {
                 Plane plane = sketch.SketchPlane.GetPlane();
@@ -232,12 +240,13 @@ public static class EditFamilyGeometryHandler
                     newLoops.Add(loop);
                 }
 
-                ApplySketchLoops(doc, sketch, newLoops, request.UnpinIfNeeded, id, "MCP: Escalar perfil");
+                currentId = ApplySketchLoops(doc, sketch, newLoops, request.UnpinIfNeeded, currentId, "MCP: Escalar perfil");
             }
+            resultIds.Add(currentId);
         }
 
-        return BuildResponse("ScaleProfile", doc, ids,
-            $"Perfil escalado (scaleX={sx:F3}, scaleY={sy:F3}) en {ids.Count} elemento(s).");
+        return BuildResponse("ScaleProfile", doc, resultIds,
+            $"Perfil escalado (scaleX={sx:F3}, scaleY={sy:F3}) en {resultIds.Count} elemento(s).");
     }
 
     private static EditFamilyGeometryResponse ExecuteOffsetProfile(UIDocument uidoc, Document doc, EditFamilyGeometryRequest request)
@@ -250,10 +259,12 @@ public static class EditFamilyGeometryHandler
             throw new ArgumentException("El valor de 'offsetMeters' es demasiado cercano a cero.");
 
         var ids = ResolveTargetIds(uidoc, doc, request);
+        var resultIds = new List<ElementId>(ids.Count);
 
         foreach (var id in ids)
         {
-            var sketches = GetEditableSketches(doc, id);
+            ElementId currentId = id;
+            var sketches = GetEditableSketches(doc, currentId);
             foreach (var sketch in sketches)
             {
                 Plane plane = sketch.SketchPlane.GetPlane();
@@ -269,17 +280,19 @@ public static class EditFamilyGeometryHandler
                     newLoops.Add(offsetLoop.ToList());
                 }
 
-                ApplySketchLoops(doc, sketch, newLoops, request.UnpinIfNeeded, id, "MCP: Desfasar perfil");
+                currentId = ApplySketchLoops(doc, sketch, newLoops, request.UnpinIfNeeded, currentId, "MCP: Desfasar perfil");
             }
+            resultIds.Add(currentId);
         }
 
-        return BuildResponse("OffsetProfile", doc, ids,
-            $"Perfil desfasado {request.OffsetMeters.Value:F4} m en {ids.Count} elemento(s).");
+        return BuildResponse("OffsetProfile", doc, resultIds,
+            $"Perfil desfasado {request.OffsetMeters.Value:F4} m en {resultIds.Count} elemento(s).");
     }
 
     private static EditFamilyGeometryResponse ExecuteReplaceProfile(UIDocument uidoc, Document doc, EditFamilyGeometryRequest request)
     {
         var ids = ResolveTargetIds(uidoc, doc, request);
+        var resultIds = new List<ElementId>(ids.Count);
 
         foreach (var id in ids)
         {
@@ -288,11 +301,12 @@ public static class EditFamilyGeometryHandler
             Plane plane = targetSketch.SketchPlane.GetPlane();
             var newLoops = BuildLoopsFromRequest(request, plane);
 
-            ApplySketchLoops(doc, targetSketch, newLoops, request.UnpinIfNeeded, id, "MCP: Reemplazar perfil");
+            var updatedId = ApplySketchLoops(doc, targetSketch, newLoops, request.UnpinIfNeeded, id, "MCP: Reemplazar perfil");
+            resultIds.Add(updatedId);
         }
 
-        return BuildResponse("ReplaceExtrusionProfile", doc, ids,
-            $"Perfil reemplazado exitosamente en {ids.Count} elemento(s).");
+        return BuildResponse("ReplaceExtrusionProfile", doc, resultIds,
+            $"Perfil reemplazado exitosamente en {resultIds.Count} elemento(s).");
     }
 
     // =====================================================================
@@ -1145,6 +1159,11 @@ public static class EditFamilyGeometryHandler
         {
             return ExecuteConfigureFrontal125Slanted(uidoc, doc, request);
         }
+        if (request.ParameterName.Equals("UnifyBarreraMsr", StringComparison.OrdinalIgnoreCase) ||
+            request.ParameterName.Equals("UnifySoporteBaranda", StringComparison.OrdinalIgnoreCase))
+        {
+            return ExecuteUnifyBarreraMsr(uidoc, doc, request);
+        }
 
         var famMgr = doc.FamilyManager
             ?? throw new InvalidOperationException("El documento no contiene un FamilyManager.");
@@ -1193,8 +1212,30 @@ public static class EditFamilyGeometryHandler
                 $"Parámetro '{request.ParameterName}' actualizado en {ids.Count} elemento(s).");
         }
 
-        // Caso B: Parámetro del FamilyManager (creándolo automáticamente si no existe)
+        // Caso B: Parámetro del FamilyManager (creándolo automáticamente si no existe, o eliminándolo si deleteParameter=true)
         FamilyParameter? famParam = famMgr.get_Parameter(request.ParameterName);
+
+        if (request.DeleteParameter)
+        {
+            if (famParam == null)
+                throw new InvalidOperationException($"No existe el parámetro de familia '{request.ParameterName}' para eliminar.");
+
+            long deletedId = famParam.Id.Value;
+            using (var trans = new Transaction(doc, "MCP: Eliminar parámetro de familia"))
+            {
+                trans.Start();
+                famMgr.RemoveParameter(famParam);
+                trans.Commit();
+            }
+
+            return new EditFamilyGeometryResponse
+            {
+                Success = true,
+                Operation = "SetFamilyParameter",
+                AffectedElementIds = new List<long> { deletedId },
+                Message = $"Parámetro de familia '{request.ParameterName}' eliminado correctamente."
+            };
+        }
 
         using (var trans = new Transaction(doc, "MCP: Modificar parámetro de familia"))
         {
@@ -1223,8 +1264,18 @@ public static class EditFamilyGeometryHandler
 
             if (famParam == null)
             {
-                bool isInstance = !string.Equals(request.StringValue, "Type", StringComparison.OrdinalIgnoreCase);
-                famParam = famMgr.AddParameter(request.ParameterName, GroupTypeId.Geometry, SpecTypeId.Length, isInstance);
+                bool isInstance = request.IsInstance
+                    ?? !string.Equals(request.StringValue, "Type", StringComparison.OrdinalIgnoreCase);
+                ForgeTypeId paramGroup = FamilyParametricTools.ResolveParameterGroup(request.ParameterGroup);
+                ForgeTypeId dataType = FamilyParametricTools.ResolveParameterDataType(request.DataType, request);
+                famParam = famMgr.AddParameter(request.ParameterName, paramGroup, dataType, isInstance);
+            }
+            else if (request.IsInstance.HasValue && famParam.IsInstance != request.IsInstance.Value)
+            {
+                if (request.IsInstance.Value)
+                    famMgr.MakeInstance(famParam);
+                else
+                    famMgr.MakeType(famParam);
             }
 
             if (request.Formula != null)
@@ -1334,7 +1385,7 @@ public static class EditFamilyGeometryHandler
         }
     }
 
-    private static List<Sketch> GetEditableSketches(Document doc, ElementId elementId)
+    internal static List<Sketch> GetEditableSketches(Document doc, ElementId elementId)
     {
         var elem = doc.GetElement(elementId);
         return elem switch
@@ -1348,7 +1399,7 @@ public static class EditFamilyGeometryHandler
         };
     }
 
-    private static void ApplySketchLoops(
+    private static ElementId ApplySketchLoops(
         Document doc,
         Sketch sketch,
         List<List<Curve>> newLoops,
@@ -1370,6 +1421,13 @@ public static class EditFamilyGeometryHandler
             unpinTx.Start();
             owner.Pinned = false;
             unpinTx.Commit();
+        }
+
+        // En documentos de familia (.rfa), SketchEditScope no está permitido por la API de Revit.
+        // Para Extrusion, se recrea preservando sus propiedades, asociaciones de parámetros y bloqueos a niveles.
+        if (doc.IsFamilyDocument && owner is Extrusion oldExt)
+        {
+            return ReplaceExtrusionInFamily(doc, oldExt, sketch, newLoops, txName);
         }
 
         using var sketchScope = new SketchEditScope(doc, txName);
@@ -1396,6 +1454,162 @@ public static class EditFamilyGeometryHandler
         }
 
         sketchScope.Commit(new RebarFailuresPreprocessor());
+        return ownerId;
+    }
+
+    private static ElementId ReplaceExtrusionInFamily(
+        Document doc,
+        Extrusion oldExt,
+        Sketch oldSketch,
+        List<List<Curve>> newLoops,
+        string txName)
+    {
+        var famMgr = doc.FamilyManager;
+        bool isSolid = oldExt.IsSolid;
+        double startFeet = oldExt.StartOffset;
+        double endFeet = oldExt.EndOffset;
+        Plane plane = oldSketch.SketchPlane.GetPlane();
+        Category? subcat = oldExt.Subcategory;
+
+        // Detectar niveles a los que estaba bloqueada la extrusión (ej. Lower Ref. Level / Upper Ref Level)
+        var lockedLevelIds = new List<ElementId>();
+        foreach (Dimension d in new FilteredElementCollector(doc).OfClass(typeof(Dimension)).Cast<Dimension>())
+        {
+            if (d.References == null || d.References.Size < 2) continue;
+            bool refsOldExt = false;
+            ElementId? lvlId = null;
+            foreach (Reference r in d.References)
+            {
+                if (r.ElementId == oldExt.Id) refsOldExt = true;
+                else if (doc.GetElement(r.ElementId) is Level) lvlId = r.ElementId;
+            }
+            if (refsOldExt && lvlId != null && !lockedLevelIds.Contains(lvlId))
+                lockedLevelIds.Add(lvlId);
+        }
+
+        // Capturar asociaciones de FamilyParameter y valores clave antes de eliminar
+        var paramAssociations = new List<(BuiltInParameter Bip, FamilyParameter FamParam)>();
+        BuiltInParameter[] copyBips =
+        {
+            BuiltInParameter.MATERIAL_ID_PARAM,
+            BuiltInParameter.IS_VISIBLE_PARAM,
+            BuiltInParameter.EXTRUSION_START_PARAM,
+            BuiltInParameter.EXTRUSION_END_PARAM
+        };
+
+        ElementId? materialId = oldExt.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM)?.AsElementId();
+        int? isVisibleVal = oldExt.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM)?.AsInteger();
+
+        if (famMgr != null)
+        {
+            foreach (var bip in copyBips)
+            {
+                var p = oldExt.get_Parameter(bip);
+                if (p == null) continue;
+                var fp = famMgr.GetAssociatedFamilyParameter(p);
+                if (fp != null)
+                    paramAssociations.Add((bip, fp));
+            }
+        }
+
+        var profile = new CurveArrArray();
+        foreach (var loop in newLoops)
+        {
+            var ca = new CurveArray();
+            foreach (var c in loop)
+                ca.Append(c);
+            profile.Append(ca);
+        }
+
+        Extrusion newExt;
+        using (var trans = new Transaction(doc, txName))
+        {
+            trans.Start();
+
+            var sp = SketchPlane.Create(doc, plane);
+            double initialEnd = Math.Abs(endFeet) > 1e-5 ? endFeet : (endFeet - startFeet);
+            newExt = doc.FamilyCreate.NewExtrusion(isSolid, profile, sp, initialEnd);
+            newExt.StartOffset = startFeet;
+            newExt.EndOffset = endFeet;
+
+            if (subcat != null)
+            {
+                try { newExt.Subcategory = subcat; } catch { }
+            }
+
+            if (materialId != null && materialId != ElementId.InvalidElementId)
+            {
+                var mp = newExt.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                if (mp != null && !mp.IsReadOnly) mp.Set(materialId);
+            }
+
+            if (isVisibleVal.HasValue)
+            {
+                var vp = newExt.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                if (vp != null && !vp.IsReadOnly) vp.Set(isVisibleVal.Value);
+            }
+
+            if (famMgr != null)
+            {
+                foreach (var (bip, fp) in paramAssociations)
+                {
+                    var np = newExt.get_Parameter(bip);
+                    if (np != null && famMgr.CanElementParameterBeAssociated(np))
+                    {
+                        try { famMgr.AssociateElementParameterToFamilyParameter(np, fp); } catch { }
+                    }
+                }
+            }
+
+            doc.Delete(oldExt.Id);
+            doc.Regenerate();
+
+            // Re-bloquear caras superior/inferior a niveles si la extrusión original estaba bloqueada a ellos
+            if (lockedLevelIds.Count > 0 && Math.Abs(plane.Normal.Z) > 0.99)
+            {
+                var elevView = new FilteredElementCollector(doc)
+                    .OfClass(typeof(View))
+                    .Cast<View>()
+                    .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.Elevation && Math.Abs(v.ViewDirection.Z) < 0.1);
+
+                if (elevView != null)
+                {
+                    var geom = newExt.get_Geometry(new Options { ComputeReferences = true, IncludeNonVisibleObjects = true, View = elevView });
+                    PlanarFace? topFace = null, botFace = null;
+                    double maxZ = double.MinValue, minZ = double.MaxValue;
+                    if (geom != null)
+                    {
+                        foreach (GeometryObject gObj in geom)
+                        {
+                            if (gObj is not Solid s) continue;
+                            foreach (Face f in s.Faces)
+                            {
+                                if (f is not PlanarFace pf || pf.Reference == null) continue;
+                                if (pf.FaceNormal.Z > 0.99 && pf.Origin.Z > maxZ) { maxZ = pf.Origin.Z; topFace = pf; }
+                                if (pf.FaceNormal.Z < -0.99 && pf.Origin.Z < minZ) { minZ = pf.Origin.Z; botFace = pf; }
+                            }
+                        }
+                    }
+
+                    foreach (var lid in lockedLevelIds)
+                    {
+                        if (doc.GetElement(lid) is not Level lvl) continue;
+                        if (topFace != null && Math.Abs(lvl.Elevation - maxZ) < 1e-3)
+                        {
+                            try { doc.FamilyCreate.NewAlignment(elevView, lvl.GetPlaneReference(), topFace.Reference); } catch { }
+                        }
+                        if (botFace != null && Math.Abs(lvl.Elevation - minZ) < 1e-3)
+                        {
+                            try { doc.FamilyCreate.NewAlignment(elevView, lvl.GetPlaneReference(), botFace.Reference); } catch { }
+                        }
+                    }
+                }
+            }
+
+            trans.Commit();
+        }
+
+        return newExt.Id;
     }
 
     private static List<List<Curve>> BuildLoopsFromRequest(EditFamilyGeometryRequest request, Plane plane)
@@ -1506,7 +1720,7 @@ public static class EditFamilyGeometryHandler
         throw new ArgumentException("Debes especificar 'profileLoops', 'rectangle' o 'circle' para definir la geometría 2D.");
     }
 
-    private static XYZ ProjectPointOntoPlane(XYZ point, Plane plane)
+    internal static XYZ ProjectPointOntoPlane(XYZ point, Plane plane)
     {
         XYZ diff = point - plane.Origin;
         double dist = diff.DotProduct(plane.Normal);
@@ -1683,7 +1897,7 @@ public static class EditFamilyGeometryHandler
         }
     }
 
-    private static void AssignFamilyManagerValue(FamilyManager famMgr, FamilyParameter fp, EditFamilyGeometryRequest request)
+    internal static void AssignFamilyManagerValue(FamilyManager famMgr, FamilyParameter fp, EditFamilyGeometryRequest request)
     {
         ForgeTypeId dataType = fp.Definition.GetDataType();
 
@@ -1735,7 +1949,7 @@ public static class EditFamilyGeometryHandler
         return value;
     }
 
-    private static EditFamilyGeometryResponse BuildResponse(
+    internal static EditFamilyGeometryResponse BuildResponse(
         string operation,
         Document doc,
         IList<ElementId> affectedIds,
@@ -2703,6 +2917,14 @@ public static class EditFamilyGeometryHandler
         }
     }
 
+    private static EditFamilyGeometryResponse ExecuteUnifyBarreraMsr(
+        UIDocument uidoc,
+        Document doc,
+        EditFamilyGeometryRequest request)
+    {
+        return BarreraMsrUnifier.Execute(uidoc, doc, request);
+    }
+
     private sealed class DetourFamilyLoadOptions : IFamilyLoadOptions
     {
         public bool OnFamilyFound(bool familyInUse, out bool overwriteParameterValues)
@@ -2719,7 +2941,7 @@ public static class EditFamilyGeometryHandler
         }
     }
 
-    private sealed class RollbackOnErrorFailuresPreprocessor : IFailuresPreprocessor
+    internal sealed class RollbackOnErrorFailuresPreprocessor : IFailuresPreprocessor
     {
         public List<string> CapturedErrors { get; } = new();
 

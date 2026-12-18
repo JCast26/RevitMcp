@@ -57,7 +57,7 @@ public static class McpToolDefinitions
         new
         {
             name = "AuditParameters",
-            description = "Filtra elementos del modelo de Revit por categoría y extrae los parámetros solicitados. IMPORTANTE: Todas las dimensiones, longitudes y áreas se devuelven automáticamente convertidas a METROS (m, m²).",
+            description = "Filtra elementos del modelo de Revit por categoría, selección actual ('selectedOnly: true') o 'elementIds' y extrae los parámetros solicitados (incluyendo __WORLD_BBOX__, __WALL_TOP_EXTREMES__, __LOCATION__, __LINK_INFO__). IMPORTANTE: Todas las dimensiones, longitudes y áreas se devuelven automáticamente convertidas a METROS (m, m²).",
             inputSchema = new
             {
                 type = "object",
@@ -66,16 +66,60 @@ public static class McpToolDefinitions
                     ["categoryName"] = new
                     {
                         type = "string",
-                        description = "Nombre de la categoría en Revit (ej. 'Doors', 'Walls', 'Windows', 'OST_Doors', 'Puertas', 'Muros', 'Rooms', 'Floors')."
+                        description = "Nombre de la categoría en Revit (ej. 'Doors', 'Walls', 'Structural Columns', 'Link:Walls'). Opcional si se usa 'selectedOnly: true' o 'elementIds'."
                     },
                     ["parameterNames"] = new
                     {
                         type = "array",
                         items = new { type = "string" },
-                        description = "Lista de nombres de los parámetros a auditar (ej. ['Height', 'Width', 'Comments', 'Mark', 'Cost', 'Area'])."
+                        description = "Lista de nombres de los parámetros a auditar (ej. ['Height', 'Width', '__LOCATION__', '__WORLD_BBOX__'])."
+                    },
+                    ["selectedOnly"] = new
+                    {
+                        type = "boolean",
+                        description = "Si es true, audita únicamente los elementos seleccionados actualmente en Revit (anfitrión o dentro de vínculos Revit)."
+                    },
+                    ["elementIds"] = new
+                    {
+                        type = "array",
+                        items = new { type = "integer" },
+                        description = "Lista opcional de ElementId específicos a auditar."
+                    },
+                    ["maxElements"] = new
+                    {
+                        type = "integer",
+                        description = "Límite máximo opcional de elementos a devolver para evitar respuestas masivas."
                     }
                 },
-                required = new[] { "categoryName", "parameterNames" }
+                required = new[] { "parameterNames" }
+            }
+        },
+        new
+        {
+            name = "GetSelectedElements",
+            description = "Inspecciona los elementos seleccionados actualmente en la pantalla de Revit (anfitrión, vínculos Revit seleccionados con Tab o familia activa), devolviendo categoría, familia, tipo, bounding box, ubicación/curva/espesor en METROS y parámetros clave.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new Dictionary<string, object>
+                {
+                    ["parameterNames"] = new
+                    {
+                        type = "array",
+                        items = new { type = "string" },
+                        description = "Lista opcional de parámetros adicionales a extraer (en metros para longitudes)."
+                    },
+                    ["includeGeometry"] = new
+                    {
+                        type = "boolean",
+                        description = "Incluir bounding box mundial, ubicación/curva y caras superiores (por defecto true)."
+                    },
+                    ["maxElements"] = new
+                    {
+                        type = "integer",
+                        description = "Número máximo de elementos seleccionados a devolver (por defecto 100)."
+                    }
+                }
             }
         },
         new
@@ -238,7 +282,7 @@ public static class McpToolDefinitions
         new
         {
             name = "EditFamilyGeometry",
-            description = "Modifica geométricamente o paramétricamente elementos dentro del documento de familia (.rfa) activo en el Editor de Familias de Revit. Soporta Move, Rotate, Mirror, SetExtrusionBounds, ScaleProfile, OffsetProfile, ReplaceExtrusionProfile, CreateExtrusion, SetFamilyParameter y DeleteElements. IMPORTANTE: Todas las coordenadas, dimensiones y desplazamientos deben enviarse estrictamente en METROS y los ángulos en GRADOS.",
+            description = "Modifica geométricamente o paramétricamente elementos dentro del documento de familia (.rfa) activo en el Editor de Familias de Revit. Soporta Move, Rotate, Mirror, SetExtrusionBounds, ScaleProfile, OffsetProfile, ReplaceExtrusionProfile, CreateExtrusion, SetFamilyParameter, DeleteElements, CombineElements, CreateReferencePlane, CreateLinearDimension, AlignAndLock y ManageFamilyTypes. IMPORTANTE: Todas las coordenadas, dimensiones y desplazamientos deben enviarse estrictamente en METROS y los ángulos en GRADOS.",
             inputSchema = new
             {
                 type = "object",
@@ -259,7 +303,12 @@ public static class McpToolDefinitions
                             "ReplaceExtrusionProfile",
                             "CreateExtrusion",
                             "SetFamilyParameter",
-                            "DeleteElements"
+                            "DeleteElements",
+                            "CombineElements",
+                            "CreateReferencePlane",
+                            "CreateLinearDimension",
+                            "AlignAndLock",
+                            "ManageFamilyTypes"
                         }
                     },
                     ["elementId"] = new
@@ -534,6 +583,186 @@ public static class McpToolDefinitions
                     {
                         type = "string",
                         description = "Fórmula para asignar o limpiar (cadena vacía) en un FamilyParameter."
+                    },
+                    ["parameterGroup"] = new
+                    {
+                        type = "string",
+                        description = "Grupo al crear parámetro en 'SetFamilyParameter' (Dimensions, Geometry, Constraints, Structural, Data, IdentityData, Materials, Visibility, Text, General)."
+                    },
+                    ["dataType"] = new
+                    {
+                        type = "string",
+                        description = "Tipo de dato al crear parámetro en 'SetFamilyParameter' (Length, Angle, Area, Volume, Number, Integer, YesNo, Text, Material)."
+                    },
+                    ["isInstance"] = new
+                    {
+                        type = "boolean",
+                        description = "True para parámetro de ejemplar (instancia), False para parámetro de tipo en 'SetFamilyParameter'."
+                    },
+                    ["deleteParameter"] = new
+                    {
+                        type = "boolean",
+                        description = "Si es true en 'SetFamilyParameter', elimina el FamilyParameter indicado."
+                    },
+                    ["viewName"] = new
+                    {
+                        type = "string",
+                        description = "Nombre opcional de la vista 2D (planta o alzado) para CreateReferencePlane, CreateLinearDimension o AlignAndLock."
+                    },
+                    ["planeName"] = new
+                    {
+                        type = "string",
+                        description = "Nombre del plano de referencia para 'CreateReferencePlane'."
+                    },
+                    ["bubbleEndMeters"] = new
+                    {
+                        type = "object",
+                        description = "Extremo burbuja del plano de referencia en METROS para 'CreateReferencePlane'.",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number" },
+                            ["y"] = new { type = "number" },
+                            ["z"] = new { type = "number" }
+                        },
+                        required = new[] { "x", "y", "z" }
+                    },
+                    ["freeEndMeters"] = new
+                    {
+                        type = "object",
+                        description = "Extremo libre del plano de referencia en METROS para 'CreateReferencePlane'.",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number" },
+                            ["y"] = new { type = "number" },
+                            ["z"] = new { type = "number" }
+                        },
+                        required = new[] { "x", "y", "z" }
+                    },
+                    ["cutVector"] = new
+                    {
+                        type = "object",
+                        description = "Vector de corte perpendicular al plano de referencia (por defecto dirección de la vista).",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number" },
+                            ["y"] = new { type = "number" },
+                            ["z"] = new { type = "number" }
+                        },
+                        required = new[] { "x", "y", "z" }
+                    },
+                    ["referenceType"] = new
+                    {
+                        type = "string",
+                        description = "Tipo 'Is Reference' para ReferencePlane (NotAReference, WeakReference, StrongReference, Left, CenterLR, Right, Front, CenterFB, Back, Bottom, CenterElevation, Top)."
+                    },
+                    ["isPinned"] = new
+                    {
+                        type = "boolean",
+                        description = "Si es true, fija (Pin) el ReferencePlane creado."
+                    },
+                    ["referencePlanes"] = new
+                    {
+                        type = "array",
+                        description = "Lista por lotes de planos de referencia a crear en 'CreateReferencePlane'.",
+                        items = new { type = "object" }
+                    },
+                    ["dimLineStartMeters"] = new
+                    {
+                        type = "object",
+                        description = "Inicio de línea de cota en METROS para 'CreateLinearDimension'.",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number" },
+                            ["y"] = new { type = "number" },
+                            ["z"] = new { type = "number" }
+                        },
+                        required = new[] { "x", "y", "z" }
+                    },
+                    ["dimLineEndMeters"] = new
+                    {
+                        type = "object",
+                        description = "Fin de línea de cota en METROS para 'CreateLinearDimension'.",
+                        properties = new Dictionary<string, object>
+                        {
+                            ["x"] = new { type = "number" },
+                            ["y"] = new { type = "number" },
+                            ["z"] = new { type = "number" }
+                        },
+                        required = new[] { "x", "y", "z" }
+                    },
+                    ["referenceTargets"] = new
+                    {
+                        type = "array",
+                        description = "Referencias (>=2) para 'CreateLinearDimension': cada elemento puede indicar elementId, referencePlaneName, levelName o (formId + segmentIndex + endPointIndex).",
+                        items = new { type = "object" }
+                    },
+                    ["isLocked"] = new
+                    {
+                        type = "boolean",
+                        description = "Bloquea la cota lineal creada cuando no lleva etiqueta de parámetro."
+                    },
+                    ["areSegmentsEqual"] = new
+                    {
+                        type = "boolean",
+                        description = "Activa restricción de igualdad EQ en cotas con 3+ referencias."
+                    },
+                    ["dimensions"] = new
+                    {
+                        type = "array",
+                        description = "Lista por lotes de cotas lineales a crear en 'CreateLinearDimension'.",
+                        items = new { type = "object" }
+                    },
+                    ["formId"] = new
+                    {
+                        type = "integer",
+                        description = "ElementId de la forma 3D (Extrusion/Blend/Revolution) para 'AlignAndLock'."
+                    },
+                    ["alignments"] = new
+                    {
+                        type = "array",
+                        description = "Lista explícita de alineaciones/bloqueos para 'AlignAndLock'.",
+                        items = new { type = "object" }
+                    },
+                    ["autoLockOrthogonalSketchToPlanes"] = new
+                    {
+                        type = "boolean",
+                        description = "Si es true en 'AlignAndLock', bloquea automáticamente cada línea recta del croquis de 'formId' que coincida con un ReferencePlane candidato ('elementIds')."
+                    },
+                    ["alignTopToLevelName"] = new
+                    {
+                        type = "string",
+                        description = "Nombre del Nivel (ej. 'Upper Ref. Level') al cual bloquear la cara superior de 'formId' en vista de alzado."
+                    },
+                    ["alignBottomToLevelName"] = new
+                    {
+                        type = "string",
+                        description = "Nombre del Nivel (ej. 'Lower Ref. Level') al cual bloquear la cara inferior de 'formId' en vista de alzado."
+                    },
+                    ["toleranceMeters"] = new
+                    {
+                        type = "number",
+                        description = "Tolerancia de coincidencia geométrica en METROS para 'AlignAndLock' (por defecto 0.001 m)."
+                    },
+                    ["subOperation"] = new
+                    {
+                        type = "string",
+                        description = "Suboperación para 'ManageFamilyTypes': Create, Rename, Delete, SetCurrent o FlexTest."
+                    },
+                    ["newTypeName"] = new
+                    {
+                        type = "string",
+                        description = "Nuevo nombre de tipo para Create o Rename en 'ManageFamilyTypes'."
+                    },
+                    ["flexParameterValues"] = new
+                    {
+                        type = "array",
+                        description = "Lista de valores de prueba [{ parameterName, numericValue / integerValue / booleanValue / stringValue }] para 'FlexTest'.",
+                        items = new { type = "object" }
+                    },
+                    ["commitFlex"] = new
+                    {
+                        type = "boolean",
+                        description = "Si es true en 'FlexTest', conserva los valores probados; si es false (por defecto), revierte tras verificar que no hay errores de restricción."
                     }
                 },
                 required = new[] { "operation" }

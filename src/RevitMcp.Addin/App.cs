@@ -230,6 +230,53 @@ public class App : IExternalApplication
 
             rebarPanel.AddItem(capitalRebarButtonData);
         }
+
+        // 7. Nuevo Panel "Visualización" -> Botón "Filtro por selección"
+        var vizPanel = GetOrCreatePanel(application, tabName, "Visualización");
+        bool hasSelectionFilterBtn = vizPanel.GetItems().Any(it => it.Name == "SelectionFilterBtn");
+        if (!hasSelectionFilterBtn)
+        {
+            var selFilterButtonData = new PushButtonData(
+                "SelectionFilterBtn",
+                "Filtro por\nselección",
+                assemblyPath,
+                typeof(Commands.SelectionFilterCmd).FullName)
+            {
+                ToolTip = "Crea filtros rápidos en la vista activa según parámetro y categorías detectadas desde la selección.",
+                LongDescription = "Permite elegir un parámetro de los elementos seleccionados y aplicarlo a una o más categorías en la vista activa. Genera filtros por todos los valores únicos (coloreando cada valor o resaltando en entramado/Halftone, con transparencia sin color en valores vacíos) y permite eliminarlos limpiamente al finalizar."
+            };
+
+            var selFilterIcon32 = LoadBitmapImage("Resources/Icons/selection_filter_icon_32.png");
+            if (selFilterIcon32 != null) selFilterButtonData.LargeImage = selFilterIcon32;
+
+            var selFilterIcon16 = LoadBitmapImage("Resources/Icons/selection_filter_icon_16.png");
+            if (selFilterIcon16 != null) selFilterButtonData.Image = selFilterIcon16;
+
+            vizPanel.AddItem(selFilterButtonData);
+        }
+
+        // 8. Panel "Visualización" -> Botón "Seleccionar por parámetro"
+        bool hasSelectByParamBtn = vizPanel.GetItems().Any(it => it.Name == "SelectByParameterBtn");
+        if (!hasSelectByParamBtn)
+        {
+            var selectByParamBtnData = new PushButtonData(
+                "SelectByParameterBtn",
+                "Seleccionar por\nparámetro",
+                assemblyPath,
+                typeof(Commands.SelectByParameterCmd).FullName)
+            {
+                ToolTip = "Selecciona elementos en Revit por ámbito, categoría, parámetro y valores elegidos.",
+                LongDescription = "Permite buscar en la vista activa, todo el proyecto o la selección actual; marcar una o más categorías; elegir un parámetro (ejemplar o tipo) y seleccionar elementos según uno o varios valores (incluido valor vacío), reemplazando, añadiendo o restando de la selección actual."
+            };
+
+            var selectParamIcon32 = LoadBitmapImage("Resources/Icons/select_by_param_icon_32.png");
+            if (selectParamIcon32 != null) selectByParamBtnData.LargeImage = selectParamIcon32;
+
+            var selectParamIcon16 = LoadBitmapImage("Resources/Icons/select_by_param_icon_16.png");
+            if (selectParamIcon16 != null) selectByParamBtnData.Image = selectParamIcon16;
+
+            vizPanel.AddItem(selectByParamBtnData);
+        }
     }
 
     private static RibbonPanel GetOrCreatePanel(UIControlledApplication application, string tabName, string panelName)

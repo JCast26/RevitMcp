@@ -88,6 +88,7 @@ public static class InspectFamilyHandler
                 {
                     ElementId = rp.Id.Value,
                     Name = rp.Name,
+                    ReferenceType = rp.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME)?.AsValueString(),
                     BubbleEnd = ToPoint3DMeters(rp.BubbleEnd),
                     FreeEnd = ToPoint3DMeters(rp.FreeEnd),
                     Normal = RoundVector(rp.Normal),
@@ -111,11 +112,51 @@ public static class InspectFamilyHandler
                 if (filterIds != null && !filterIds.Contains(dim.Id.Value))
                     continue;
 
-                response.Dimensions.Add(BuildDimensionDto(dim));
+                response.Dimensions.Add(BuildDimensionDto(doc, dim));
             }
         }
 
-        // 5. Familias anidadas
+        // 5. Vistas y niveles de la familia
+        var activeViewId = uidoc.ActiveView?.Id;
+        var views = new FilteredElementCollector(doc)
+            .OfClass(typeof(View))
+            .Cast<View>()
+            .Where(v => !v.IsTemplate &&
+                        v.ViewType != ViewType.ProjectBrowser &&
+                        v.ViewType != ViewType.SystemBrowser &&
+                        v.ViewType != ViewType.Internal &&
+                        v.ViewType != ViewType.Schedule)
+            .OrderBy(v => v.ViewType.ToString())
+            .ThenBy(v => v.Name);
+
+        foreach (var v in views)
+        {
+            response.Views.Add(new FamilyViewDto
+            {
+                ElementId = v.Id.Value,
+                Name = v.Name,
+                ViewType = v.ViewType.ToString(),
+                GenLevelName = (v as ViewPlan)?.GenLevel?.Name,
+                IsActive = activeViewId != null && v.Id == activeViewId
+            });
+        }
+
+        var levels = new FilteredElementCollector(doc)
+            .OfClass(typeof(Level))
+            .Cast<Level>()
+            .OrderBy(l => l.Elevation);
+
+        foreach (var lvl in levels)
+        {
+            response.Levels.Add(new FamilyLevelDto
+            {
+                ElementId = lvl.Id.Value,
+                Name = lvl.Name,
+                ElevationMeters = Math.Round(UnitConverter.FeetToMeters(lvl.Elevation), 4)
+            });
+        }
+
+        // 6. Familias anidadas
         var nested = new FilteredElementCollector(doc)
             .OfClass(typeof(FamilyInstance))
             .Cast<FamilyInstance>();
@@ -268,40 +309,56 @@ public static class InspectFamilyHandler
             case Extrusion ext:
                 dto.StartOffsetMeters = Math.Round(UnitConverter.FeetToMeters(ext.StartOffset), 4);
                 dto.EndOffsetMeters = Math.Round(UnitConverter.FeetToMeters(ext.EndOffset), 4);
-                PopulateSketchInfo(ext.Sketch, dto, includeProfileCurves, isTopProfile: false);
+                PopulateSketchInfo(doc, ext.Sketch, dto, includeProfileCurves, isTopProfile: false);
                 break;
 
             case Blend blend:
                 dto.StartOffsetMeters = Math.Round(UnitConverter.FeetToMeters(blend.BottomOffset), 4);
                 dto.EndOffsetMeters = Math.Round(UnitConverter.FeetToMeters(blend.TopOffset), 4);
-                PopulateSketchInfo(blend.BottomSketch, dto, includeProfileCurves, isTopProfile: false);
+                PopulateSketchInfo(doc, blend.BottomSketch, dto, includeProfileCurves, isTopProfile: false);
                 if (includeProfileCurves && blend.TopSketch != null)
                 {
-                    dto.TopProfileLoops = ExtractProfileLoops(blend.TopSketch.Profile);
+                    dto.TopProfileLoops = ExtractProfileLoops(doc, blend.TopSketch, blend.TopSketch.Profile);
                 }
                 break;
 
             case Revolution rev:
                 dto.StartAngleDegrees = Math.Round(UnitConverter.RadiansToDegrees(rev.StartAngle), 4);
                 dto.EndAngleDegrees = Math.Round(UnitConverter.RadiansToDegrees(rev.EndAngle), 4);
-                PopulateSketchInfo(rev.Sketch, dto, includeProfileCurves, isTopProfile: false);
+                PopulateSketchInfo(doc, rev.Sketch, dto, includeProfileCurves, isTopProfile: false);
                 break;
 
             case Sweep sweep:
                 if (includeProfileCurves)
                 {
                     if (sweep.PathSketch != null)
-                        dto.ProfileLoops = ExtractProfileLoops(sweep.PathSketch.Profile);
+                        dto.ProfileLoops = ExtractProfileLoops(doc, sweep.PathSketch, sweep.PathSketch.Profile);
                     if (sweep.ProfileSketch != null)
-                        dto.TopProfileLoops = ExtractProfileLoops(sweep.ProfileSketch.Profile);
+                        dto.TopProfileLoops = ExtractProfileLoops(doc, sweep.ProfileSketch, sweep.ProfileSketch.Profile);
                 }
                 break;
 
             case SweptBlend sb:
-                PopulateSketchInfo(sb.BottomSketch, dto, includeProfileCurves, isTopProfile: false);
-                if (includeProfileCurves && sb.TopSketch != null)
+                if (sb.BottomSketch != null && sb.BottomProfileSymbol == null)
                 {
-                    dto.TopProfileLoops = ExtractProfileLoops(sb.TopSketch.Profile);
+                    PopulateSketchInfo(doc, sb.BottomSketch, dto, includeProfileCurves, isTopProfile: false);
+                }
+                else if (sb.PathSketch != null)
+                {
+                    PopulateSketchInfo(doc, sb.PathSketch, dto, includeProfileCurves, isTopProfile: false);
+                }
+                else if (includeProfileCurves && sb.SelectedPath != null)
+                {
+                    var ca = new CurveArray();
+                    ca.Append(sb.SelectedPath);
+                    var caa = new CurveArrArray();
+                    caa.Append(ca);
+                    dto.ProfileLoops = ExtractProfileLoops(doc, null, caa);
+                }
+
+                if (includeProfileCurves && sb.TopSketch != null && sb.TopProfileSymbol == null)
+                {
+                    try { dto.TopProfileLoops = ExtractProfileLoops(doc, sb.TopSketch, sb.TopSketch.Profile); } catch { }
                 }
                 PopulateSweptBlendSymbolInfo(doc, sb, dto);
                 break;
@@ -361,10 +418,11 @@ public static class InspectFamilyHandler
                 sym2 = doc.GetElement(p2Id) as FamilySymbol;
         }
 
+        var famMgr = doc.FamilyManager;
+
         if (sym1 != null)
         {
             dto.AssociatedParameters["Profile1Symbol"] = $"{sym1.FamilyName} : {sym1.Name} (Id: {sym1.Id.Value})";
-            var famMgr = doc.FamilyManager;
             if (famMgr != null)
             {
                 foreach (Parameter p in sym1.Parameters)
@@ -381,10 +439,49 @@ public static class InspectFamilyHandler
         if (sym2 != null)
         {
             dto.AssociatedParameters["Profile2Symbol"] = $"{sym2.FamilyName} : {sym2.Name} (Id: {sym2.Id.Value})";
+            if (famMgr != null)
+            {
+                foreach (Parameter p in sym2.Parameters)
+                {
+                    var assoc = famMgr.GetAssociatedFamilyParameter(p);
+                    if (assoc != null)
+                    {
+                        dto.AssociatedParameters[$"Profile2Symbol.{p.Definition.Name}"] = assoc.Definition.Name;
+                    }
+                }
+            }
         }
+
+        void RecordSbParam(string key, BuiltInParameter bip, bool isLength = false, bool isAngle = false)
+        {
+            var p = sb.get_Parameter(bip);
+            if (p == null) return;
+            var assoc = famMgr?.GetAssociatedFamilyParameter(p);
+            string valStr = p.StorageType switch
+            {
+                StorageType.Double when isLength => $"{Math.Round(UnitConverter.FeetToMeters(p.AsDouble()), 4)} m",
+                StorageType.Double when isAngle => $"{Math.Round(UnitConverter.RadiansToDegrees(p.AsDouble()), 4)} deg",
+                StorageType.Integer => p.AsInteger().ToString(),
+                _ => p.AsValueString() ?? string.Empty
+            };
+            dto.AssociatedParameters[key] = assoc != null ? $"{valStr} -> {assoc.Definition.Name}" : valStr;
+        }
+
+        RecordSbParam("Profile1.OffsetY", BuiltInParameter.PROFILE1_OFFSET_Y, isLength: true);
+        RecordSbParam("Profile2.OffsetY", BuiltInParameter.PROFILE2_OFFSET_Y, isLength: true);
+        RecordSbParam("Profile1.OffsetX", BuiltInParameter.PROFILE1_OFFSET_X, isLength: true);
+        RecordSbParam("Profile2.OffsetX", BuiltInParameter.PROFILE2_OFFSET_X, isLength: true);
+        RecordSbParam("Profile1.Angle", BuiltInParameter.PROFILE1_ANGLE, isAngle: true);
+        RecordSbParam("Profile2.Angle", BuiltInParameter.PROFILE2_ANGLE, isAngle: true);
+        RecordSbParam("Profile1.Flipped", BuiltInParameter.PROFILE1_FLIPPED_HOR);
+        RecordSbParam("Profile2.Flipped", BuiltInParameter.PROFILE2_FLIPPED_HOR);
+        if (sb.SelectedPath != null)
+            dto.AssociatedParameters["PathMode"] = $"SelectedPath (CurveId: {sb.SelectedPath.Id})";
+        else if (sb.PathSketch != null)
+            dto.AssociatedParameters["PathMode"] = $"PathSketch (Id: {sb.PathSketch.Id.Value})";
     }
 
-    private static void PopulateSketchInfo(Sketch? sketch, FamilyFormDto dto, bool includeProfileCurves, bool isTopProfile)
+    private static void PopulateSketchInfo(Document doc, Sketch? sketch, FamilyFormDto dto, bool includeProfileCurves, bool isTopProfile)
     {
         if (sketch == null)
             return;
@@ -398,27 +495,65 @@ public static class InspectFamilyHandler
 
         if (includeProfileCurves)
         {
-            var loops = ExtractProfileLoops(sketch.Profile);
-            if (isTopProfile)
-                dto.TopProfileLoops = loops;
-            else
-                dto.ProfileLoops = loops;
+            try
+            {
+                var loops = ExtractProfileLoops(doc, sketch, sketch.Profile);
+                if (isTopProfile)
+                    dto.TopProfileLoops = loops;
+                else
+                    dto.ProfileLoops = loops;
+            }
+            catch
+            {
+                // Algunos croquis internos de SweptBlend basados en FamilySymbolProfile no exponen Profile.
+            }
         }
     }
 
-    private static List<List<SketchSegmentDto>> ExtractProfileLoops(CurveArrArray? profile)
+    private static List<List<SketchSegmentDto>> ExtractProfileLoops(Document doc, Sketch? sketch, CurveArrArray? profile)
     {
         var result = new List<List<SketchSegmentDto>>();
         if (profile == null)
             return result;
+
+        var sketchCurves = sketch != null
+            ? sketch.GetAllElements()
+                .Select(id => doc.GetElement(id))
+                .OfType<CurveElement>()
+                .Where(ce => ce.GeometryCurve != null && ce.GeometryCurve.IsBound)
+                .ToList()
+            : new List<CurveElement>();
+        var usedCurveIds = new HashSet<long>();
 
         foreach (CurveArray curveArray in profile)
         {
             var loop = new List<SketchSegmentDto>();
             foreach (Curve curve in curveArray)
             {
+                long? matchedCurveId = null;
+                if (curve.IsBound && sketchCurves.Count > 0)
+                {
+                    XYZ mid = curve.Evaluate(0.5, true);
+                    XYZ p0 = curve.GetEndPoint(0);
+                    XYZ p1 = curve.GetEndPoint(1);
+                    foreach (var ce in sketchCurves)
+                    {
+                        if (usedCurveIds.Contains(ce.Id.Value)) continue;
+                        var gc = ce.GeometryCurve;
+                        if (gc.Evaluate(0.5, true).DistanceTo(mid) < 1e-3 &&
+                            ((gc.GetEndPoint(0).DistanceTo(p0) < 1e-3 && gc.GetEndPoint(1).DistanceTo(p1) < 1e-3) ||
+                             (gc.GetEndPoint(0).DistanceTo(p1) < 1e-3 && gc.GetEndPoint(1).DistanceTo(p0) < 1e-3)))
+                        {
+                            matchedCurveId = ce.Id.Value;
+                            usedCurveIds.Add(ce.Id.Value);
+                            break;
+                        }
+                    }
+                }
+
                 var seg = new SketchSegmentDto
                 {
+                    ElementId = matchedCurveId,
                     CurveType = curve.GetType().Name,
                     Start = curve.IsBound ? ToPoint3DMeters(curve.GetEndPoint(0)) : new Point3D(),
                     End = curve.IsBound ? ToPoint3DMeters(curve.GetEndPoint(1)) : new Point3D(),
@@ -444,7 +579,7 @@ public static class InspectFamilyHandler
         return result;
     }
 
-    private static FamilyDimensionDto BuildDimensionDto(Dimension dim)
+    private static FamilyDimensionDto BuildDimensionDto(Document doc, Dimension dim)
     {
         double? valMeters = null;
         if (dim.Value.HasValue)
@@ -465,6 +600,16 @@ public static class InspectFamilyHandler
             // Dimensiones multisegmento no exponen IsLocked único
         }
 
+        bool? areEqual = null;
+        try
+        {
+            if (dim.Segments != null && dim.Segments.Size > 1)
+                areEqual = dim.AreSegmentsEqual;
+        }
+        catch
+        {
+        }
+
         string? labelName = null;
         try
         {
@@ -475,12 +620,52 @@ public static class InspectFamilyHandler
             // Algunas cotas del sistema no soportan FamilyLabel
         }
 
+        string? viewName = null;
+        try
+        {
+            if (dim.View != null)
+                viewName = dim.View.Name;
+        }
+        catch
+        {
+        }
+
+        var refLabels = new List<string>();
+        int refCount = 0;
+        try
+        {
+            if (dim.References != null)
+            {
+                refCount = dim.References.Size;
+                foreach (Reference r in dim.References)
+                {
+                    var targetElem = doc.GetElement(r.ElementId);
+                    string desc = targetElem switch
+                    {
+                        ReferencePlane rp => $"RP:{(string.IsNullOrWhiteSpace(rp.Name) ? "unnamed" : rp.Name)}({rp.Id.Value})",
+                        Level lvl => $"Level:{lvl.Name}({lvl.Id.Value})",
+                        CurveElement ce => $"Curve({ce.Id.Value})",
+                        null => $"Elem({r.ElementId.Value})",
+                        _ => $"{targetElem.GetType().Name}({targetElem.Id.Value})"
+                    };
+                    refLabels.Add(desc);
+                }
+            }
+        }
+        catch
+        {
+        }
+
         return new FamilyDimensionDto
         {
             ElementId = dim.Id.Value,
             ValueMeters = valMeters,
             IsLocked = isLocked,
-            LabelParameterName = labelName
+            AreSegmentsEqual = areEqual,
+            LabelParameterName = labelName,
+            ViewName = viewName,
+            ReferenceCount = refCount,
+            ReferenceSummary = refLabels.Count > 0 ? string.Join(" | ", refLabels) : null
         };
     }
 }

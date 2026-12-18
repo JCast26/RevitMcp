@@ -53,6 +53,10 @@ public class BoundingBoxMetersDto
 /// </summary>
 public class SketchSegmentDto
 {
+    [JsonPropertyName("elementId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ElementId { get; set; }
+
     [JsonPropertyName("curveType")]
     public string CurveType { get; set; } = string.Empty;
 
@@ -180,6 +184,10 @@ public class ReferencePlaneDto
     [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 
+    [JsonPropertyName("referenceType")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReferenceType { get; set; }
+
     [JsonPropertyName("bubbleEnd")]
     public Point3D BubbleEnd { get; set; } = new();
 
@@ -207,9 +215,61 @@ public class FamilyDimensionDto
     [JsonPropertyName("isLocked")]
     public bool? IsLocked { get; set; }
 
+    [JsonPropertyName("areSegmentsEqual")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AreSegmentsEqual { get; set; }
+
     [JsonPropertyName("labelParameterName")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LabelParameterName { get; set; }
+
+    [JsonPropertyName("viewName")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ViewName { get; set; }
+
+    [JsonPropertyName("referenceCount")]
+    public int ReferenceCount { get; set; }
+
+    [JsonPropertyName("referenceSummary")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReferenceSummary { get; set; }
+}
+
+/// <summary>
+/// Vista disponible dentro del Editor de Familias.
+/// </summary>
+public class FamilyViewDto
+{
+    [JsonPropertyName("elementId")]
+    public long ElementId { get; set; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("viewType")]
+    public string ViewType { get; set; } = string.Empty;
+
+    [JsonPropertyName("genLevelName")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GenLevelName { get; set; }
+
+    [JsonPropertyName("isActive")]
+    public bool IsActive { get; set; }
+}
+
+/// <summary>
+/// Nivel disponible en la familia (ej. Lower Ref. Level, Upper Ref. Level).
+/// </summary>
+public class FamilyLevelDto
+{
+    [JsonPropertyName("elementId")]
+    public long ElementId { get; set; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("elevationMeters")]
+    public double ElevationMeters { get; set; }
 }
 
 /// <summary>
@@ -275,6 +335,12 @@ public class InspectFamilyResponse
 
     [JsonPropertyName("nestedInstances")]
     public List<NestedInstanceDto> NestedInstances { get; set; } = new();
+
+    [JsonPropertyName("views")]
+    public List<FamilyViewDto> Views { get; set; } = new();
+
+    [JsonPropertyName("levels")]
+    public List<FamilyLevelDto> Levels { get; set; } = new();
 }
 
 // =========================================================================
@@ -429,6 +495,211 @@ public class EditFamilyGeometryRequest
 
     [JsonPropertyName("formula")]
     public string? Formula { get; set; }
+
+    [JsonPropertyName("parameterGroup")]
+    public string? ParameterGroup { get; set; }
+
+    [JsonPropertyName("dataType")]
+    public string? DataType { get; set; }
+
+    [JsonPropertyName("isInstance")]
+    public bool? IsInstance { get; set; }
+
+    [JsonPropertyName("deleteParameter")]
+    public bool DeleteParameter { get; set; }
+
+    // CreateReferencePlane
+    [JsonPropertyName("viewName")]
+    public string? ViewName { get; set; }
+
+    [JsonPropertyName("planeName")]
+    public string? PlaneName { get; set; }
+
+    [JsonPropertyName("bubbleEndMeters")]
+    public Point3D? BubbleEndMeters { get; set; }
+
+    [JsonPropertyName("freeEndMeters")]
+    public Point3D? FreeEndMeters { get; set; }
+
+    [JsonPropertyName("cutVector")]
+    public Point3D? CutVector { get; set; }
+
+    [JsonPropertyName("referenceType")]
+    public string? ReferenceType { get; set; }
+
+    [JsonPropertyName("isPinned")]
+    public bool? IsPinned { get; set; }
+
+    [JsonPropertyName("referencePlanes")]
+    public List<ReferencePlaneSpecDto>? ReferencePlanes { get; set; }
+
+    // CreateLinearDimension
+    [JsonPropertyName("dimLineStartMeters")]
+    public Point3D? DimLineStartMeters { get; set; }
+
+    [JsonPropertyName("dimLineEndMeters")]
+    public Point3D? DimLineEndMeters { get; set; }
+
+    [JsonPropertyName("referenceTargets")]
+    public List<DimensionReferenceTargetDto>? ReferenceTargets { get; set; }
+
+    [JsonPropertyName("isLocked")]
+    public bool? IsLocked { get; set; }
+
+    [JsonPropertyName("areSegmentsEqual")]
+    public bool? AreSegmentsEqual { get; set; }
+
+    [JsonPropertyName("dimensions")]
+    public List<LinearDimensionSpecDto>? Dimensions { get; set; }
+
+    // AlignAndLock
+    [JsonPropertyName("formId")]
+    public long? FormId { get; set; }
+
+    [JsonPropertyName("alignments")]
+    public List<SketchAlignmentSpecDto>? Alignments { get; set; }
+
+    [JsonPropertyName("autoLockOrthogonalSketchToPlanes")]
+    public bool AutoLockOrthogonalSketchToPlanes { get; set; }
+
+    [JsonPropertyName("alignTopToLevelName")]
+    public string? AlignTopToLevelName { get; set; }
+
+    [JsonPropertyName("alignBottomToLevelName")]
+    public string? AlignBottomToLevelName { get; set; }
+
+    [JsonPropertyName("toleranceMeters")]
+    public double? ToleranceMeters { get; set; }
+
+    // ManageFamilyTypes
+    [JsonPropertyName("subOperation")]
+    public string? SubOperation { get; set; }
+
+    [JsonPropertyName("newTypeName")]
+    public string? NewTypeName { get; set; }
+
+    [JsonPropertyName("flexParameterValues")]
+    public List<FlexParameterValueDto>? FlexParameterValues { get; set; }
+
+    [JsonPropertyName("commitFlex")]
+    public bool CommitFlex { get; set; }
+}
+
+public class ReferencePlaneSpecDto
+{
+    [JsonPropertyName("planeName")]
+    public string? PlaneName { get; set; }
+
+    [JsonPropertyName("bubbleEndMeters")]
+    public Point3D BubbleEndMeters { get; set; } = new();
+
+    [JsonPropertyName("freeEndMeters")]
+    public Point3D FreeEndMeters { get; set; } = new();
+
+    [JsonPropertyName("cutVector")]
+    public Point3D? CutVector { get; set; }
+
+    [JsonPropertyName("referenceType")]
+    public string? ReferenceType { get; set; }
+
+    [JsonPropertyName("isPinned")]
+    public bool? IsPinned { get; set; }
+}
+
+public class DimensionReferenceTargetDto
+{
+    [JsonPropertyName("elementId")]
+    public long? ElementId { get; set; }
+
+    [JsonPropertyName("referencePlaneName")]
+    public string? ReferencePlaneName { get; set; }
+
+    [JsonPropertyName("levelName")]
+    public string? LevelName { get; set; }
+
+    [JsonPropertyName("formId")]
+    public long? FormId { get; set; }
+
+    [JsonPropertyName("loopIndex")]
+    public int? LoopIndex { get; set; }
+
+    [JsonPropertyName("segmentIndex")]
+    public int? SegmentIndex { get; set; }
+
+    [JsonPropertyName("endPointIndex")]
+    public int? EndPointIndex { get; set; }
+}
+
+public class LinearDimensionSpecDto
+{
+    [JsonPropertyName("viewName")]
+    public string? ViewName { get; set; }
+
+    [JsonPropertyName("dimLineStartMeters")]
+    public Point3D DimLineStartMeters { get; set; } = new();
+
+    [JsonPropertyName("dimLineEndMeters")]
+    public Point3D DimLineEndMeters { get; set; } = new();
+
+    [JsonPropertyName("referenceTargets")]
+    public List<DimensionReferenceTargetDto> ReferenceTargets { get; set; } = new();
+
+    [JsonPropertyName("parameterName")]
+    public string? ParameterName { get; set; }
+
+    [JsonPropertyName("isLocked")]
+    public bool? IsLocked { get; set; }
+
+    [JsonPropertyName("areSegmentsEqual")]
+    public bool? AreSegmentsEqual { get; set; }
+}
+
+public class SketchAlignmentSpecDto
+{
+    [JsonPropertyName("referencePlaneId")]
+    public long? ReferencePlaneId { get; set; }
+
+    [JsonPropertyName("referencePlaneName")]
+    public string? ReferencePlaneName { get; set; }
+
+    [JsonPropertyName("levelName")]
+    public string? LevelName { get; set; }
+
+    [JsonPropertyName("curveElementId")]
+    public long? CurveElementId { get; set; }
+
+    [JsonPropertyName("formId")]
+    public long? FormId { get; set; }
+
+    [JsonPropertyName("loopIndex")]
+    public int? LoopIndex { get; set; }
+
+    [JsonPropertyName("segmentIndex")]
+    public int? SegmentIndex { get; set; }
+
+    [JsonPropertyName("endPointIndex")]
+    public int? EndPointIndex { get; set; }
+
+    [JsonPropertyName("faceNormal")]
+    public Point3D? FaceNormal { get; set; }
+}
+
+public class FlexParameterValueDto
+{
+    [JsonPropertyName("parameterName")]
+    public string ParameterName { get; set; } = string.Empty;
+
+    [JsonPropertyName("numericValue")]
+    public double? NumericValue { get; set; }
+
+    [JsonPropertyName("integerValue")]
+    public int? IntegerValue { get; set; }
+
+    [JsonPropertyName("booleanValue")]
+    public bool? BooleanValue { get; set; }
+
+    [JsonPropertyName("stringValue")]
+    public string? StringValue { get; set; }
 }
 
 /// <summary>
@@ -451,4 +722,8 @@ public class EditFamilyGeometryResponse
     [JsonPropertyName("updatedBoundingBox")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BoundingBoxMetersDto? UpdatedBoundingBox { get; set; }
+
+    [JsonPropertyName("details")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, object?>? Details { get; set; }
 }

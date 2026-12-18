@@ -120,7 +120,8 @@ public class RevitExternalEventHandler : IExternalEventHandler
     /// </summary>
     private IpcResponse ProcessRequest(UIApplication uiapp, IpcRequest request)
     {
-        var doc = uiapp.ActiveUIDocument?.Document;
+        var uidoc = uiapp.ActiveUIDocument;
+        var doc = uidoc?.Document;
 
         switch (request.Action)
         {
@@ -130,11 +131,26 @@ public class RevitExternalEventHandler : IExternalEventHandler
                 var modelReq = JsonSerializer.Deserialize<AuditParametersRequest>(request.Payload, options)
                     ?? throw new ArgumentException("Payload inválido para AuditParameters");
 
-                if (doc == null)
+                if (uidoc == null || doc == null)
                     return IpcResponse.Fail(request.Id, "No hay ningún documento activo en Revit.");
 
-                var result = AuditParametersHandler.Execute(doc, modelReq);
-                var json = JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true });
+                var result = AuditParametersHandler.Execute(uidoc, modelReq);
+                var json = JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = result.Count <= 50 });
+                return IpcResponse.Ok(request.Id, json);
+            }
+
+            case "GetSelectedElements":
+            {
+                if (uidoc == null || doc == null)
+                    return IpcResponse.Fail(request.Id, "No hay ningún documento activo en Revit.");
+
+                var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                var modelReq = string.IsNullOrWhiteSpace(request.Payload)
+                    ? new GetSelectedElementsRequest()
+                    : (JsonSerializer.Deserialize<GetSelectedElementsRequest>(request.Payload, options) ?? new GetSelectedElementsRequest());
+
+                var result = GetSelectedElementsHandler.Execute(uidoc, modelReq);
+                var json = JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = result.Count <= 50 });
                 return IpcResponse.Ok(request.Id, json);
             }
 
@@ -165,7 +181,6 @@ public class RevitExternalEventHandler : IExternalEventHandler
 
             case "InspectFamily":
             {
-                var uidoc = uiapp.ActiveUIDocument;
                 if (uidoc == null)
                     return IpcResponse.Fail(request.Id, "No hay ningún documento activo en Revit.");
 
@@ -181,7 +196,6 @@ public class RevitExternalEventHandler : IExternalEventHandler
 
             case "EditFamilyGeometry":
             {
-                var uidoc = uiapp.ActiveUIDocument;
                 if (uidoc == null)
                     return IpcResponse.Fail(request.Id, "No hay ningún documento activo en Revit.");
 
@@ -238,7 +252,6 @@ public class RevitExternalEventHandler : IExternalEventHandler
 
             case "ToggleRebarFilter":
             {
-                var uidoc = uiapp.ActiveUIDocument;
                 if (uidoc == null)
                     return IpcResponse.Fail(request.Id, "No hay ningún documento activo en Revit.");
 
@@ -260,7 +273,7 @@ public class RevitExternalEventHandler : IExternalEventHandler
             }
 
             default:
-                return IpcResponse.Fail(request.Id, $"Acción desconocida '{request.Action}'. Acciones disponibles: AuditParameters, CreateModelElement, ManageFamilyCreation, InspectFamily, EditFamilyGeometry, CreateBeamStirrups, CreateWallRebar, CreateCapitalRebar, ToggleRebarFilter, Ping.");
+                return IpcResponse.Fail(request.Id, $"Acción desconocida '{request.Action}'. Acciones disponibles: AuditParameters, GetSelectedElements, CreateModelElement, ManageFamilyCreation, InspectFamily, EditFamilyGeometry, CreateBeamStirrups, CreateWallRebar, CreateCapitalRebar, ToggleRebarFilter, Ping.");
         }
     }
 

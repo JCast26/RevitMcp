@@ -143,6 +143,27 @@ public class Program
 
         if (ipcResponse.Success)
         {
+            const int maxFrameBytes = 3 * 1024 * 1024;
+            string payloadText = ipcResponse.Result ?? "{}";
+            int byteCount = Encoding.UTF8.GetByteCount(payloadText);
+
+            if (byteCount > maxFrameBytes)
+            {
+                var truncatedError = new
+                {
+                    content = new object[]
+                    {
+                        new
+                        {
+                            type = "text",
+                            text = $"Error: la respuesta de '{toolName}' ({byteCount / (1024.0 * 1024.0):F2} MB) excede el límite seguro del canal JSON-RPC (3.00 MB). Usa filtros más específicos ('selectedOnly: true', 'elementIds', 'maxElements', o una categoría concreta) para evitar saturar el transporte MCP."
+                        }
+                    },
+                    isError = true
+                };
+                return JsonRpcResponse.Success(request.Id, truncatedError);
+            }
+
             var successResult = new
             {
                 content = new object[]
@@ -150,7 +171,7 @@ public class Program
                     new
                     {
                         type = "text",
-                        text = ipcResponse.Result ?? "{}"
+                        text = payloadText
                     }
                 }
             };
